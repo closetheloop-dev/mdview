@@ -13,8 +13,16 @@ export interface Key {
     | "escape"
     | "ctrl-c"
     | "ctrl-u"
+    | "tab"
+    | "backtab"
+    | "wheel-up"
+    | "wheel-down"
+    | "click"
     | "char";
   ch?: string;
+  /** 1-based terminal column/row of a click. */
+  x?: number;
+  y?: number;
 }
 
 const ESC_SEQUENCES: Record<string, Key["name"]> = {
@@ -30,6 +38,7 @@ const ESC_SEQUENCES: Record<string, Key["name"]> = {
   "[6~": "pagedown",
   "[7~": "home",
   "[8~": "end",
+  "[Z": "backtab",
   OA: "up",
   OB: "down",
   OC: "right",
@@ -37,6 +46,24 @@ const ESC_SEQUENCES: Record<string, Key["name"]> = {
   OH: "home",
   OF: "end",
 };
+
+const SGR_MOUSE = /^\[<(\d+);(\d+);(\d+)([Mm])$/; // after the leading ESC
+const MOUSE_MODIFIERS = 4 | 8 | 16; // shift, meta, ctrl
+
+/**
+ * Map a complete SGR mouse report ("\x1b[<b;x;yM") to a key: wheel up/down,
+ * or a left-button press as a click. Releases ("m"), motion, and other
+ * buttons are not used and yield null.
+ */
+function decodeMouse(seq: string): Key | null {
+  const m = SGR_MOUSE.exec(seq.slice(1));
+  if (!m) return null;
+  const button = Number(m[1]) & ~MOUSE_MODIFIERS;
+  if (button === 64) return { name: "wheel-up" };
+  if (button === 65) return { name: "wheel-down" };
+  if (button === 0 && m[4] === "M") return { name: "click", x: Number(m[2]), y: Number(m[3]) };
+  return null;
+}
 
 /**
  * Stateful decoder of raw stdin chunks into key events. An escape sequence
@@ -80,6 +107,8 @@ export class KeyDecoder {
             this.pending = s.slice(i);
             break;
           }
+          const mouse = decodeMouse(s.slice(i, j + 1));
+          if (mouse) keys.push(mouse);
           i = j + 1;
         } else if (i + 1 >= s.length) {
           // Lone ESC at the end of the chunk: might be a split sequence.
@@ -93,6 +122,7 @@ export class KeyDecoder {
       }
       i += 1;
       if (c === "\r" || c === "\n") keys.push({ name: "enter" });
+      else if (c === "\t") keys.push({ name: "tab" });
       else if (c === "\x7f" || c === "\b") keys.push({ name: "backspace" });
       else if (c === "\x03") keys.push({ name: "ctrl-c" });
       else if (c === "\x15") keys.push({ name: "ctrl-u" });

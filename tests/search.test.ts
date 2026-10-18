@@ -8,6 +8,7 @@ import {
   pickInitialMatch,
   SearchHistory,
 } from "../src/pager/search";
+import { Tab } from "../src/pager/tab";
 import { type Line, mkLine } from "../src/render/types";
 
 const line = (text: string): Line => mkLine([{ text, style: {} }]);
@@ -200,51 +201,34 @@ describe("applyHighlights", () => {
   });
 });
 
-describe("Pager search state", () => {
+describe("Tab search state", () => {
   test("autoreload restores a valid current match after matches reappear", () => {
-    const pager = new Pager(marked.lexer("match"), "test.md") as unknown as {
-      setDocument(tokens: ReturnType<typeof marked.lexer>): void;
-      render(): void;
-      paint(): void;
-      query: string | null;
-      matches: Match[];
-      current: number;
-    };
-    pager.paint = () => {};
-    pager.render();
-    pager.query = "match";
-    pager.matches = [{ line: 0, start: 0, end: 5 }];
-    pager.current = 0;
+    const tab = new Tab("/t/test.md", "/t/test.md", "test.md", marked.lexer("match"));
+    tab.layout(80, 20, false);
+    expect(tab.commitSearch("match", 1)).toBeNull();
+    expect(tab.current).toBe(0);
 
-    pager.setDocument(marked.lexer("absent"));
-    pager.setDocument(marked.lexer("match"));
+    tab.setDocument(marked.lexer("absent"));
+    expect(tab.current).toBe(-1);
+    tab.setDocument(marked.lexer("match"));
 
-    expect(pager.current).toBe(0);
+    expect(tab.current).toBe(0);
   });
 });
 
 describe("Pager status bar", () => {
-  test("does not pass terminal control sequences through from the filename", () => {
-    const pager = new Pager([], "safe\x1b]0;spoofed\x07.md") as unknown as {
-      cols: number;
-      statusBar(): string;
-    };
+  const statusFor = (name: string) => {
+    const pager = new Pager() as unknown as { tabs: Tab[]; cols: number; statusBar(): string };
+    pager.tabs = [new Tab("/t/x.md", "/t/x.md", name, [])];
     pager.cols = 120;
+    return pager.statusBar();
+  };
 
-    const status = pager.statusBar();
-
-    expect(status).not.toContain("\x1b]0;spoofed\x07");
+  test("does not pass terminal control sequences through from the filename", () => {
+    expect(statusFor("safe\x1b]0;spoofed\x07.md")).not.toContain("\x1b]0;spoofed\x07");
   });
 
   test("does not pass newlines through from the filename", () => {
-    const pager = new Pager([], "first line\nspoofed line.md") as unknown as {
-      cols: number;
-      statusBar(): string;
-    };
-    pager.cols = 120;
-
-    const status = pager.statusBar();
-
-    expect(status).not.toContain("\n");
+    expect(statusFor("first line\nspoofed line.md")).not.toContain("\n");
   });
 });

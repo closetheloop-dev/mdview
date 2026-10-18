@@ -29,4 +29,17 @@ describe("command-line arguments", () => {
     expect(result.exitCode).toBe(2);
     expect(result.stderr.toString()).toContain("Usage: mdview <file.md>");
   });
+
+  test("piped output accepts only one file", () => {
+    const entrypoint = new URL("../src/index.ts", import.meta.url).pathname;
+    const fixture = new URL("./fixtures/kitchen-sink.md", import.meta.url).pathname;
+    const result = Bun.spawnSync({
+      cmd: [process.execPath, "run", entrypoint, fixture, fixture],
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr.toString()).toContain("multiple files need an interactive terminal");
+  });
 });

@@ -91,4 +91,54 @@ describe("decodeKeys", () => {
     // \x1b[1;5C is ctrl-right — unmapped, must not corrupt the stream
     expect(decodeKeys("\x1b[1;5Cq")).toEqual([{ name: "char", ch: "q" }]);
   });
+
+  test("SGR mouse wheel reports", () => {
+    expect(decodeKeys("\x1b[<64;10;5M\x1b[<65;10;5M")).toEqual([
+      { name: "wheel-up" },
+      { name: "wheel-down" },
+    ]);
+  });
+
+  test("wheel with modifier held still scrolls", () => {
+    // 68 = shift + wheel-up, 81 = ctrl + wheel-down
+    expect(decodeKeys("\x1b[<68;1;1M\x1b[<81;1;1M")).toEqual([
+      { name: "wheel-up" },
+      { name: "wheel-down" },
+    ]);
+  });
+
+  test("wheel report split across input chunks is decoded once complete", () => {
+    const decoder = new KeyDecoder();
+    const keys = [
+      decoder.decode("\x1b[<6"),
+      decoder.decode("5;120;4"),
+      decoder.decode("0M"),
+    ].flat();
+    expect(keys).toEqual([{ name: "wheel-down" }]);
+  });
+
+  test("left-button press is a click with 1-based coordinates", () => {
+    expect(decodeKeys("\x1b[<0;12;3M")).toEqual([{ name: "click", x: 12, y: 3 }]);
+  });
+
+  test("click with a modifier held is still a click", () => {
+    expect(decodeKeys("\x1b[<16;1;1M")).toEqual([{ name: "click", x: 1, y: 1 }]); // ctrl
+  });
+
+  test("releases, motion, and other buttons are dropped without stray keys", () => {
+    // release, drag motion, middle press, right press
+    expect(decodeKeys("\x1b[<0;5;5m\x1b[<32;6;5M\x1b[<1;5;5M\x1b[<2;5;5M")).toEqual([]);
+  });
+
+  test("tab and shift-tab", () => {
+    expect(decodeKeys("\t\x1b[Z")).toEqual([{ name: "tab" }, { name: "backtab" }]);
+  });
+
+  test("wheel reports interleaved with typed keys", () => {
+    expect(decodeKeys("j\x1b[<65;3;3Mq")).toEqual([
+      { name: "char", ch: "j" },
+      { name: "wheel-down" },
+      { name: "char", ch: "q" },
+    ]);
+  });
 });

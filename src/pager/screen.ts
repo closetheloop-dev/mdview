@@ -1,7 +1,16 @@
 import { writeSync } from "node:fs";
 
 const ENTER_ALT = "\x1b[?1049h\x1b[?25l"; // alternate screen + hide cursor
-const LEAVE_ALT = "\x1b[0m\x1b[?25h\x1b[?1049l"; // reset styles, show cursor, main screen
+// SGR-encoded (1006) button tracking (1000): wheel events arrive as
+// "\x1b[<64;x;yM". Passed through by ssh, and by tmux whether or not its own
+// `mouse` option is on. Legacy X10 encoding is avoided: its raw coordinate
+// bytes are indistinguishable from typed input.
+const MOUSE_ON = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF = "\x1b[?1006l\x1b[?1000l";
+// mouse off, reset styles, show cursor, main screen. Mouse reporting is
+// disabled unconditionally: left on, every mouse move would type garbage
+// into the shell.
+const LEAVE_ALT = `${MOUSE_OFF}\x1b[0m\x1b[?25h\x1b[?1049l`;
 
 let active = false;
 
@@ -33,6 +42,12 @@ export function leaveScreen(): void {
   }
   if (process.stdin.isTTY) process.stdin.setRawMode(false);
   process.stdin.pause();
+}
+
+/** Turn terminal mouse reporting on or off (no-op outside the TUI). */
+export function setMouse(on: boolean): void {
+  if (!active) return;
+  process.stdout.write(on ? MOUSE_ON : MOUSE_OFF);
 }
 
 function onFatalSignal(): void {

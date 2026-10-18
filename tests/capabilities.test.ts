@@ -6,8 +6,12 @@ import { describe, expect, test } from "bun:test";
  * The shipped program (first-party code plus its single runtime dependency,
  * bundled exactly as `bun build --compile` would) must have no capability
  * beyond:
- *   - reading the input file named on the command line (fs readFileSync)
- *   - watching that file's directory for changes, read-only
+ *   - reading markdown files the user names: on the command line, at the
+ *     open prompt, in the file picker, or by following a link (fs
+ *     readFileSync, plus realpath/stat to resolve them)
+ *   - listing directory contents for the picker and path completion
+ *     (fs readdirSync), read-only
+ *   - watching open files' directories for changes, read-only
  *     (fs watch, with fs watchFile stat-polling as fallback)
  *   - reading keystrokes from stdin
  *   - writing ANSI text to stdout/stderr
@@ -47,6 +51,7 @@ describe("shipped-bundle capability invariant", () => {
     // Positive control: proves we are scanning the real program, not an
     // empty or failed bundle.
     expect(bundle).toContain("readFileSync");
+    expect(bundle).toContain("readdirSync");
     expect(bundle).toContain("watchForChanges");
     expect(bundle.length).toBeGreaterThan(10_000);
   });

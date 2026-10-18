@@ -3,33 +3,65 @@ import { type Span, type Style, sanitizeText, theme } from "../style";
 import { displayWidth, truncateToWidth } from "../width";
 import { renderInline } from "./inline";
 import { renderTable } from "./table";
-import { BLANK_LINE, type Line, mkLine } from "./types";
+import { BLANK_LINE, type Line, mkLine, type RenderedDocument } from "./types";
 import { truncateSpansToWidth, wrapSpans } from "./wrap";
 
+export interface RenderOptions {
+  /** Wrap table cells onto multiple lines instead of truncating them. */
+  wrapTables: boolean;
+}
+
+const DEFAULT_OPTIONS: RenderOptions = { wrapTables: false };
+
 /** Render a marked block-token stream to display lines wrapped at `width`. */
-export function renderBlocks(tokens: Token[], width: number): Line[] {
+export function renderBlocks(
+  tokens: Token[],
+  width: number,
+  opts: RenderOptions = DEFAULT_OPTIONS,
+): Line[] {
+  return renderDocument(tokens, width, opts).lines;
+}
+
+/** Like renderBlocks, also reporting where each top-level block starts. */
+export function renderDocument(
+  tokens: Token[],
+  width: number,
+  opts: RenderOptions = DEFAULT_OPTIONS,
+): RenderedDocument {
   const w = Math.max(1, width);
+  const blockStarts: number[] = [];
+  const lines = renderBlockSeq(tokens, w, "blank", opts, blockStarts);
   // Hard guarantee that no line exceeds the requested width, even at widths
   // narrower than structural prefixes (quote bars, bullets, table minimums).
-  return renderBlockSeq(tokens, w, "blank").map((line) =>
-    displayWidth(line.plain) > w ? mkLine(truncateSpansToWidth(line.spans, w)) : line,
-  );
+  return {
+    lines: lines.map((line) =>
+      displayWidth(line.plain) > w ? mkLine(truncateSpansToWidth(line.spans, w)) : line,
+    ),
+    blockStarts,
+  };
 }
 
 /** Render a sequence of blocks, joined by a blank line or nothing (tight lists). */
-function renderBlockSeq(tokens: Token[], width: number, join: "blank" | "none"): Line[] {
+function renderBlockSeq(
+  tokens: Token[],
+  width: number,
+  join: "blank" | "none",
+  opts: RenderOptions,
+  blockStarts?: number[],
+): Line[] {
   const out: Line[] = [];
   for (const token of tokens) {
     if (token.type === "space") continue;
-    const lines = renderBlock(token, width);
+    const lines = renderBlock(token, width, opts);
     if (lines.length === 0) continue;
     if (out.length > 0 && join === "blank") out.push(BLANK_LINE);
+    blockStarts?.push(out.length);
     out.push(...lines);
   }
   return out;
 }
 
-function renderBlock(token: Token, width: number): Line[] {
+function renderBlock(token: Token, width: number, opts: RenderOptions): Line[] {
   switch (token.type) {
     case "heading":
       return renderHeading(token as Tokens.Heading, width);
@@ -42,11 +74,11 @@ function renderBlock(token: Token, width: number): Line[] {
     case "code":
       return renderCode(token as Tokens.Code, width);
     case "blockquote":
-      return renderBlockquote(token as Tokens.Blockquote, width);
+      return renderBlockquote(token as Tokens.Blockquote, width, opts);
     case "list":
-      return renderList(token as Tokens.List, width);
+      return renderList(token as Tokens.List, width, opts);
     case "table":
-      return renderTable(token as Tokens.Table, width);
+      return renderTable(token as Tokens.Table, width, opts.wrapTables);
     case "hr":
       return [mkLine([{ text: "─".repeat(width), style: { fg: theme.border } }])];
     case "html":
@@ -98,13 +130,13 @@ function renderCode(token: Tokens.Code, width: number): Line[] {
   );
 }
 
-function renderBlockquote(token: Tokens.Blockquote, width: number): Line[] {
+function renderBlockquote(token: Tokens.Blockquote, width: number, opts: RenderOptions): Line[] {
   const bar: Span = { text: "│ ", style: { fg: theme.border } };
-  const inner = renderBlockSeq(token.tokens, Math.max(1, width - 2), "blank");
+  const inner = renderBlockSeq(token.tokens, Math.max(1, width - 2), "blank", opts);
   return inner.map((line) => mkLine([bar, ...line.spans]));
 }
 
-function renderList(token: Tokens.List, width: number): Line[] {
+function renderList(token: Tokens.List, width: number, opts: RenderOptions): Line[] {
   const out: Line[] = [];
   const start = token.ordered ? (token.start === "" ? 1 : Number(token.start)) : 0;
   token.items.forEach((item, i) => {
@@ -117,6 +149,7 @@ function renderList(token: Tokens.List, width: number): Line[] {
       contentTokens,
       Math.max(1, width - bulletWidth),
       item.loose ? "blank" : "none",
+      opts,
     );
     if (out.length > 0 && token.loose) out.push(BLANK_LINE);
     if (inner.length === 0) inner.push(BLANK_LINE);

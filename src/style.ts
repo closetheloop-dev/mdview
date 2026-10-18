@@ -7,6 +7,8 @@ export interface Style {
   inverse?: boolean;
   /** 256-color foreground index; undefined = terminal default */
   fg?: number;
+  /** Link target (href) of the text, for click/Enter link following. Not painted. */
+  link?: string;
 }
 
 export interface Span {

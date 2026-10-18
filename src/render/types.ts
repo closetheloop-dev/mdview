@@ -6,10 +6,14 @@ export interface Line {
   plain: string;
 }
 
-export interface RenderedDoc {
+export interface RenderedDocument {
   lines: Line[];
-  /** Terminal width this document was rendered for. */
-  width: number;
+  /**
+   * Index into `lines` of the first line of each rendered top-level block,
+   * in document order. Lets the pager keep its place across re-renders that
+   * change block heights.
+   */
+  blockStarts: number[];
 }
 
 export function mkLine(spans: Span[]): Line {

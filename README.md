@@ -51,10 +51,12 @@ delivered for files edited by Windows programs on `/mnt`.
 
 ```sh
 mdview README.md          # interactive pager
-mdview README.md | less   # piped: plain rendered text, no ANSI
+mdview *.md               # several files, one tab each
+mdview README.md | less   # piped: plain rendered text, no ANSI (one file only)
+mdview -w README.md       # --wrap-tables: wrap wide table cells instead of truncating
 ```
 
-The pager reloads automatically when the file changes on disk (scroll
+The pager reloads automatically when a file changes on disk (scroll
 position is kept), so you can leave it open while editing.
 
 ### Keys
@@ -69,7 +71,42 @@ position is kept), so you can leave it open while editing.
 | `↑` / `↓` in prompt | browse search history (this session, shared by `/` and `?`) |
 | `n` / `N` | next / previous match, relative to the search direction |
 | `Esc` | clear search highlights |
-| `q`, Ctrl-C | quit |
+| `t` | toggle tables between one line per row (cells truncated with `…`) and wrapped cells |
+| mouse wheel | scroll three lines (works over ssh and inside tmux) |
+| `m` | toggle mouse capture off/on, e.g. to select text with the mouse |
+| `q` | close the current tab (quits on the last one) |
+| `x` | quit, closing all tabs (asks y/n first) |
+| Ctrl-C | quit immediately |
+
+While the mouse is captured, most terminals still let you select text by
+holding Shift while dragging.
+
+### Wide tables and multiple files
+
+![Toggling table wrapping with t, then opening files as tabs and switching between them](docs/tables-and-tabs.gif)
+
+**Wide tables.** A table wider than the terminal is shrunk to fit, one
+line per row, with cells that don't fit cut off with `…`. Press `t` to
+wrap the cells onto as many lines as they need instead (rows are then
+separated by a rule); press `t` again to go back. The setting applies to
+every table and tab. Start in wrapped mode with `-w` / `--wrap-tables`,
+which also applies to piped output.
+
+**Multiple files.** With two or more files open, a tab bar appears on the
+top row. Click a tab to switch to it, or use the keyboard:
+
+| Key | Action |
+|---|---|
+| `[` / `]` | previous / next tab |
+| `1`–`9` | go to tab 1–9 |
+| `o` | open a file by path, relative to the current file's folder (Tab completes; a folder opens the picker) |
+| `O` | pick a file from a list of the current file's folder (`j`/`k` move, Enter opens or enters a folder, `h` parent, `/` filter, Esc cancels; click works too) |
+| `Tab` / `Shift-Tab` | select the next / previous link |
+| `Enter` | open the selected link |
+
+Clicking a link (or selecting it and pressing Enter) to another local
+markdown file opens it in a new tab; a file that is already open just
+switches to its tab. Web links can't be opened from mdview.
 
 Renders headings, emphasis, lists (nested, ordered, task), blockquotes,
 code blocks, GitHub-style tables with alignment, links, and horizontal
@@ -80,9 +117,10 @@ rules. CJK and emoji widths are handled correctly.
 Requires Bun (no Node/npm needed; version pinned in `.bun-version`).
 Dependency versions are exact-pinned; install with `bun install
 --frozen-lockfile` to reproduce the locked tree. The program's capability
-surface (read the input file, watch its directory for changes, read
-stdin, write stdout — no network, no subprocesses, no fs writes, no
-eval) is enforced by
+surface (read the markdown files you open, list folders for the picker
+and path completion, watch open files' folders for changes, read stdin,
+write stdout — no network, no subprocesses, no fs writes, no eval) is
+enforced by
 `tests/capabilities.test.ts`, which scans the shipped bundle on every test
 run.
 

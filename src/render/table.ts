@@ -3,6 +3,7 @@ import { type Span, theme } from "../style";
 import { displayWidth, graphemes } from "../width";
 import { renderInline } from "./inline";
 import { type Line, mkLine } from "./types";
+import { wrapSpans } from "./wrap";
 
 const borderStyle = { fg: theme.border } as const;
 
@@ -15,7 +16,12 @@ interface Cell {
 
 const MIN_COL = 3;
 
-export function renderTable(token: Tokens.Table, width: number): Line[] {
+/**
+ * Render a table as box-drawn lines at most `width` columns wide. Cells that
+ * don't fit are truncated with "…", or with `wrap`, word-wrapped within their
+ * column (rows then span several lines, separated by rules).
+ */
+export function renderTable(token: Tokens.Table, width: number, wrap = false): Line[] {
   const headerRow = token.header.map(toCell);
   const bodyRows = token.rows.map((row) => row.map(toCell));
   const aligns: Align[] = token.align;
@@ -33,11 +39,15 @@ export function renderTable(token: Tokens.Table, width: number): Line[] {
     colWidths[widest]!--;
   }
 
+  const rowLines = wrap ? wrappedRowLines : truncatedRowLine;
   const lines: Line[] = [];
   lines.push(borderLine(colWidths, "┌", "┬", "┐"));
-  lines.push(contentLine(headerRow, colWidths, aligns, true));
+  lines.push(...rowLines(headerRow, colWidths, aligns, true));
   lines.push(borderLine(colWidths, "├", "┼", "┤"));
-  for (const row of bodyRows) lines.push(contentLine(row, colWidths, aligns, false));
+  bodyRows.forEach((row, i) => {
+    if (wrap && i > 0) lines.push(borderLine(colWidths, "├", "┼", "┤"));
+    lines.push(...rowLines(row, colWidths, aligns, false));
+  });
   lines.push(borderLine(colWidths, "└", "┴", "┘"));
   return lines;
 }
@@ -56,12 +66,44 @@ function borderLine(colWidths: number[], left: string, mid: string, right: strin
   return mkLine([{ text, style: borderStyle }]);
 }
 
-function contentLine(row: Cell[], colWidths: number[], aligns: Align[], header: boolean): Line {
+function truncatedRowLine(
+  row: Cell[],
+  colWidths: number[],
+  aligns: Align[],
+  header: boolean,
+): Line[] {
+  const cells = colWidths.map((colWidth, i) => {
+    const cell = row[i] ?? { spans: [], width: 0 };
+    return cell.width > colWidth ? truncateCell(cell, colWidth) : cell;
+  });
+  return [contentLine(cells, colWidths, aligns, header)];
+}
+
+function wrappedRowLines(
+  row: Cell[],
+  colWidths: number[],
+  aligns: Align[],
+  header: boolean,
+): Line[] {
+  const wrapped = colWidths.map((colWidth, i) => wrapSpans(row[i]?.spans ?? [], colWidth));
+  const height = Math.max(...wrapped.map((cellLines) => cellLines.length));
+  const lines: Line[] = [];
+  for (let k = 0; k < height; k++) {
+    const cells = wrapped.map((cellLines) => {
+      const spans = cellLines[k] ?? [];
+      return { spans, width: displayWidth(spans.map((s) => s.text).join("")) };
+    });
+    lines.push(contentLine(cells, colWidths, aligns, header));
+  }
+  return lines;
+}
+
+/** One table row line from cells already fitted to their column widths. */
+function contentLine(cells: Cell[], colWidths: number[], aligns: Align[], header: boolean): Line {
   const spans: Span[] = [{ text: "│", style: borderStyle }];
   for (let i = 0; i < colWidths.length; i++) {
     const colWidth = colWidths[i]!;
-    let cell = row[i] ?? { spans: [], width: 0 };
-    if (cell.width > colWidth) cell = truncateCell(cell, colWidth);
+    const cell = cells[i]!;
     const cellSpans = header
       ? cell.spans.map((s) => ({ ...s, style: { ...s.style, bold: true } }))
       : cell.spans;

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { marked } from "marked";
-import { renderBlocks } from "../src/render/render";
+import { renderBlocks, renderDocument } from "../src/render/render";
 import { displayWidth } from "../src/width";
 
 const render = (md: string, width = 80) => renderBlocks(marked.lexer(md), width);
@@ -12,6 +12,14 @@ describe("renderBlocks invariants (kitchen sink)", () => {
   for (const width of [80, 40, 20]) {
     test(`no line exceeds width ${width}`, () => {
       for (const line of render(fixture, width)) {
+        expect(displayWidth(line.plain)).toBeLessThanOrEqual(width);
+      }
+    });
+  }
+
+  for (const width of [80, 40, 20]) {
+    test(`no line exceeds width ${width} with wrapped tables`, () => {
+      for (const line of renderBlocks(marked.lexer(fixture), width, { wrapTables: true })) {
         expect(displayWidth(line.plain)).toBeLessThanOrEqual(width);
       }
     });
@@ -108,5 +116,16 @@ describe("blocks", () => {
         expect(displayWidth(line.plain)).toBeLessThanOrEqual(1);
       }
     }
+  });
+});
+
+describe("renderDocument block starts", () => {
+  test("each top-level block's first line is indexed, skipping blank separators", () => {
+    const md = "# Title\n\npara one\nstill one\n\n- a\n- b\n\n| h |\n|---|\n| x |";
+    const { lines, blockStarts } = renderDocument(marked.lexer(md), 80);
+    expect(blockStarts).toEqual([0, 2, 4, 7]);
+    expect(lines[blockStarts[1]!]!.plain).toBe("para one still one");
+    expect(lines[blockStarts[2]!]!.plain).toBe("• a");
+    expect(lines[blockStarts[3]!]!.plain.startsWith("┌")).toBe(true);
   });
 });

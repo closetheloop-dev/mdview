@@ -25,13 +25,17 @@ export function renderInline(tokens: Token[], base: Style = {}): Span[] {
         spans.push({ text: sanitizeText(token.text), style: { ...base, fg: theme.inlineCode } });
         break;
       case "link": {
+        // The href rides along in the style (styles are copied through
+        // wrapping, truncation, and highlighting) so the pager can find the
+        // link under a click; the trailing " (url)" is part of the link too.
+        const link = token.href || undefined;
         spans.push(
-          ...renderInline(token.tokens ?? [], { ...base, underline: true, fg: theme.link }),
+          ...renderInline(token.tokens ?? [], { ...base, underline: true, fg: theme.link, link }),
         );
         if (token.href && token.href !== token.text && token.href !== `mailto:${token.text}`) {
           spans.push({
             text: sanitizeText(` (${token.href})`),
-            style: { ...base, fg: theme.linkUrl },
+            style: { ...base, fg: theme.linkUrl, link },
           });
         }
         break;
