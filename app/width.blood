@@ -1,0 +1,48 @@
+namespace mdview.app
+
+/// Split a string into grapheme clusters (user-perceived characters).
+pub fn graphemes(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let n: u64 = s.len()
+    while at < n {
+        let end: u64 = std.text.next_grapheme(s, at)
+        let cluster: view str = s[at..end]
+        out.push(cluster.to_owned())
+        at = end
+    }
+    out
+}
+
+/// Display width of a string in terminal columns (CJK/emoji aware).
+pub fn display_width(s: str) -> u64 {
+    std.text.str_width(s)
+}
+
+/// Truncate a string so its display width is at most `max`.
+/// If truncation happens and `ellipsis` is given, it is appended and its
+/// width counted against the budget.
+pub fn truncate_to_width(s: str, max: u64, ellipsis: str = "") -> str {
+    if display_width(s) <= max {
+        return s.clone()
+    }
+    let suffix: str = if display_width(ellipsis) > max { "" } else { ellipsis.clone() }
+    let budget: u64 = max - display_width(suffix)
+    let out: str = std.text.with_capacity(s.len())
+    let used: u64 = 0
+    let at: u64 = 0
+    let n: u64 = s.len()
+    while at < n {
+        let end: u64 = std.text.next_grapheme(s, at)
+        let cluster: view str = s[at..end]
+        let width: u64 = std.text.grapheme_width(cluster)
+        if used + width > budget {
+            break
+        }
+        out.push(cluster)
+        used += width
+        at = end
+    }
+    out.push(suffix)
+    out
+}

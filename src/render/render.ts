@@ -13,6 +13,9 @@ export interface RenderOptions {
 
 const DEFAULT_OPTIONS: RenderOptions = { wrapTables: false };
 
+/** No terminal is this wide, but COLUMNS can say so, and a rule fills the width. */
+const MAX_RENDER_WIDTH = 1_000_000;
+
 /** Render a marked block-token stream to display lines wrapped at `width`. */
 export function renderBlocks(
   tokens: Token[],
@@ -28,7 +31,7 @@ export function renderDocument(
   width: number,
   opts: RenderOptions = DEFAULT_OPTIONS,
 ): RenderedDocument {
-  const w = Math.max(1, width);
+  const w = Math.min(MAX_RENDER_WIDTH, Math.max(1, Math.trunc(width)));
   const blockStarts: number[] = [];
   const lines = renderBlockSeq(tokens, w, "blank", opts, blockStarts);
   // Hard guarantee that no line exceeds the requested width, even at widths

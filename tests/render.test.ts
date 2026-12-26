@@ -25,6 +25,14 @@ describe("renderBlocks invariants (kitchen sink)", () => {
     });
   }
 
+  test("absurd widths are clamped, fractions dropped", () => {
+    for (const width of [1e30, Number.POSITIVE_INFINITY]) {
+      expect(plains("---", width)[0]!.length).toBe(1_000_000);
+    }
+    expect(plains("---", 40.9)[0]!.length).toBe(40);
+    expect(plains("---", -5)[0]!.length).toBe(1);
+  });
+
   test("plain equals span concatenation", () => {
     for (const line of render(fixture)) {
       expect(line.plain).toBe(line.spans.map((s) => s.text).join(""));

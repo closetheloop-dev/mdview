@@ -1,0 +1,16 @@
+Package {
+    name: "mdview.term"
+    src: "."
+    caps: []
+    ffi: .Some { value: Ffi { symbols: [
+        "isatty",
+        "signal",
+        "close",
+        "poll",
+        "sigprocmask",
+        "signalfd",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch",
+    ] } }
+}

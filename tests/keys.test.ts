@@ -134,6 +134,42 @@ describe("decodeKeys", () => {
     expect(decodeKeys("\t\x1b[Z")).toEqual([{ name: "tab" }, { name: "backtab" }]);
   });
 
+  // The pager flushes when the rest of a sequence takes longer than 50 ms.
+  const withPauses = (...chunks: string[]) => {
+    const decoder = new KeyDecoder();
+    return chunks.flatMap((chunk) => [...decoder.decode(chunk), ...decoder.flush()]);
+  };
+
+  test("a mouse report split by a long pause types no keys, wherever it is split", () => {
+    const report = "\x1b[<65;12;40M";
+    for (let at = 2; at < report.length; at++) {
+      expect(withPauses(report.slice(0, at), report.slice(at))).toEqual([{ name: "wheel-down" }]);
+    }
+    expect(withPauses("\x1b[<0;12;4", "0m")).toEqual([]); // a release: no "m" key
+    expect(withPauses("\x1b[<6", "5;12", ";40M")).toEqual([{ name: "wheel-down" }]);
+  });
+
+  test("a pause right after ESC still recognizes the rest", () => {
+    const esc = { name: "escape" as const };
+    expect(withPauses("\x1b", "[<65;12;40M")).toEqual([esc, { name: "wheel-down" }]);
+    expect(withPauses("\x1b", "[A")).toEqual([esc, { name: "up" }]);
+    expect(withPauses("\x1b", "OB")).toEqual([esc, { name: "down" }]);
+    expect(withPauses("\x1bO", "B")).toEqual([{ name: "down" }]);
+  });
+
+  test("a sequence that is never completed does not swallow the next key", () => {
+    expect(withPauses("\x1b[<65;1", "j")).toEqual([{ name: "char", ch: "j" }]);
+    expect(withPauses("\x1b[<65;1", "\x03")).toEqual([{ name: "ctrl-c" }]);
+    expect(withPauses("\x1b[<65;1", "\x1b[B")).toEqual([{ name: "down" }]);
+    expect(withPauses("\x1b[1;5", "q")).toEqual([{ name: "char", ch: "q" }]);
+  });
+
+  test("keys typed after Escape stay keys", () => {
+    const char = (ch: string) => ({ name: "char" as const, ch });
+    expect(withPauses("\x1b", "[", "5")).toEqual([{ name: "escape" }, char("["), char("5")]);
+    expect(withPauses("\x1b", "O", "A")).toEqual([{ name: "escape" }, char("O"), char("A")]);
+  });
+
   test("wheel reports interleaved with typed keys", () => {
     expect(decodeKeys("j\x1b[<65;3;3Mq")).toEqual([
       { name: "char", ch: "j" },

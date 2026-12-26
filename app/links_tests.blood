@@ -1,0 +1,148 @@
+namespace mdview.app
+
+test "linkRanges: link text and its trailing (url) form one range" {
+    let lines: Vec<Line> = render_blocks("see [the docs](docs.md) here", 80)
+    let line: Line = lines[0]
+    let ranges: Vec<LinkRange> = link_ranges(line)
+    assert ranges.len() == 1
+    let r: LinkRange = ranges[0]
+    assert r.href == "docs.md"
+    assert line.plain[r.start..r.end] == "the docs (docs.md)"
+}
+
+test "linkRanges: autolinked URL whose text equals its href" {
+    let lines: Vec<Line> = render_blocks("<https://example.com>", 80)
+    let ranges: Vec<LinkRange> = link_ranges(lines[0])
+    assert ranges.len() == 1
+    assert ranges[0].start == 0
+    assert ranges[0].end == 19
+    assert ranges[0].href == "https://example.com"
+}
+
+test "linkRanges: a link wrapped across lines yields a range on each line" {
+    let lines: Vec<Line> = render_blocks("[one two three four five six](a.md)", 12)
+    let with_links: u64 = 0
+    for line in lines {
+        let ranges: Vec<LinkRange> = link_ranges(line)
+        if ranges.len() > 0 {
+            with_links += 1
+            assert ranges[0].href == "a.md"
+        }
+    }
+    assert with_links > 1
+}
+
+test "linkRanges: links inside table cells keep their href" {
+    let lines: Vec<Line> = render_blocks("| h |\n|---|\n| [x](x.md) |", 80)
+    let hrefs: Vec<str> = []
+    for line in lines {
+        for r in link_ranges(line) {
+            hrefs.push(r.href.clone())
+        }
+    }
+    assert hrefs.len() == 1
+    assert hrefs[0] == "x.md"
+}
+
+test "linkRanges: search highlights do not lose the link" {
+    let lines: Vec<Line> = render_blocks("[abc](a.md)", 80)
+    let line: Line = lines[0]
+    let highlighted: Line = mk_line(apply_highlights(line, [
+        HighlightRange { start: 1, end: 2, current: true },
+    ]))
+    let ranges: Vec<LinkRange> = link_ranges(highlighted)
+    assert ranges.len() == 1
+    assert ranges[0].start == 0
+    assert ranges[0].href == "a.md"
+}
+
+test "linkRanges: two adjacent different links stay separate" {
+    let lines: Vec<Line> = render_blocks("[a](a.md)[b](b.md)", 80)
+    let ranges: Vec<LinkRange> = link_ranges(lines[0])
+    assert ranges.len() == 2
+    assert ranges[0].href == "a.md"
+    assert ranges[1].href == "b.md"
+}
+
+test "linkAtColumn: hits link text by display column, misses plain text" {
+    let lines: Vec<Line> = render_blocks("go [here](h.md) now", 80)
+    let line: Line = lines[0]
+    assert link_at_column(line, 0) is .None
+    match link_at_column(line, 3) {
+        .Some(range) => assert range.href == "h.md",
+        .None => assert false,
+    }
+    assert link_at_column(line, 200) is .None
+}
+
+test "linkAtColumn: columns after wide characters map correctly" {
+    let lines: Vec<Line> = render_blocks("日本 [x](x.md)", 80)
+    let line: Line = lines[0]
+    assert link_at_column(line, 4) is .None
+    match link_at_column(line, 5) {
+        .Some(range) => assert range.href == "x.md",
+        .None => assert false,
+    }
+}
+
+test "offsetAtColumn: either half of a wide character" {
+    match offset_at_column("a日b", 1) {
+        .Some(v) => assert v == 1,
+        .None => assert false,
+    }
+    match offset_at_column("a日b", 2) {
+        .Some(v) => assert v == 1,
+        .None => assert false,
+    }
+    match offset_at_column("a日b", 3) {
+        .Some(v) => assert v == 4,
+        .None => assert false,
+    }
+    assert offset_at_column("a日b", 4) is .None
+}
+
+priv fn expect_link(href: str, from_file: str, want: str) needs { std.sys.Fs } {
+    match resolve_link(href, from_file) {
+        .Some(path) => assert path == want,
+        .None => assert false,
+    }
+}
+
+priv fn expect_no_link(href: str, from_file: str) needs { std.sys.Fs } {
+    match resolve_link(href, from_file) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+}
+
+test "resolveLink: relative paths resolve against the current file's folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let from: str = "/docs/guide/index.md"
+        expect_link("other.md", from, "/docs/guide/other.md")
+        expect_link("./sub/a.markdown", from, "/docs/guide/sub/a.markdown")
+        expect_link("../README.md", from, "/docs/README.md")
+        expect_link("/abs/x.MD", from, "/abs/x.MD")
+    }
+}
+
+test "resolveLink: fragments are dropped and %-escapes decoded" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let from: str = "/docs/guide/index.md"
+        expect_link("other.md#install", from, "/docs/guide/other.md")
+        expect_link("my%20notes.md", from, "/docs/guide/my notes.md")
+        expect_link("bad%zz.md", from, "/docs/guide/bad%zz.md")
+        expect_link("bad%2.md", from, "/docs/guide/bad%2.md")
+        expect_link("%FF.md", from, "/docs/guide/%FF.md")
+    }
+}
+
+test "resolveLink: non-file and non-markdown links are rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let from: str = "/docs/guide/index.md"
+        expect_no_link("https://example.com/a.md", from)
+        expect_no_link("mailto:me@example.com", from)
+        expect_no_link("#section", from)
+        expect_no_link("image.png", from)
+        expect_no_link("file:///etc/x.md", from)
+    }
+}

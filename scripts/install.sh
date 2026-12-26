@@ -28,9 +28,9 @@ done
 
 # sha256sum on Linux, shasum on macOS (macOS has no sha256sum by default).
 if command -v sha256sum >/dev/null 2>&1; then
-  SHACHECK=(sha256sum -c SHA256SUMS.txt --ignore-missing)
+  SHACHECK=(sha256sum -c)
 elif command -v shasum >/dev/null 2>&1; then
-  SHACHECK=(shasum -a 256 -c SHA256SUMS.txt --ignore-missing)
+  SHACHECK=(shasum -a 256 -c)
 else
   err "need sha256sum or shasum to verify the download"
 fi
@@ -75,12 +75,13 @@ curl -fsSL "$base_url/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" ||
   err "failed to download SHA256SUMS.txt from $base_url"
 
 # --- Verify checksum -------------------------------------------------------
+# Only this archive's line: Alpine's sha256sum has no --ignore-missing.
 echo "Verifying checksum…"
-(cd "$tmp" && "${SHACHECK[@]}") || err "checksum verification failed for $archive"
+(cd "$tmp" && grep -F "  $archive" SHA256SUMS.txt >expected.txt && "${SHACHECK[@]}" expected.txt) || err "checksum verification failed for $archive"
 
 # --- Smoke test (before touching any existing install) ---------------------
 # The checksum proves the download is authentic, but not that it can run on
-# this machine (e.g. incompatible glibc). Exercise the new binary in the temp
+# this machine (e.g. no AVX2 on linux-x64). Exercise the new binary in the temp
 # dir first; if it can't run, abort without clobbering a working install.
 tar -xzf "$tmp/$archive" -C "$tmp" mdview
 chmod +x "$tmp/mdview"

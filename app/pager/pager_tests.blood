@@ -1,0 +1,1412 @@
+namespace mdview.app
+
+priv fn kchar(ch: str) -> Key {
+    Key { name: .Char, ch: ch.clone(), x: 0, y: 0 }
+}
+
+priv fn knamed(name: KeyName) -> Key {
+    Key { name, ch: "", x: 0, y: 0 }
+}
+
+priv fn kclick(x: u64, y: u64) -> Key {
+    Key { name: .Click, ch: "", x, y }
+}
+
+priv fn tab_with(path: str, name: str, source: str) -> Tab {
+    Tab.new(TabInput {
+        abs_path: path.clone(),
+        real_path: path.clone(),
+        name: name.clone(),
+        source: source.clone(),
+    })
+}
+
+priv fn pager_one(path: str, name: str, source: str, rows: u64, cols: u64) -> Pager {
+    let p: Pager = Pager.new()
+    p.tabs.push(tab_with(path, name, source))
+    p.rows = rows
+    p.cols = cols
+    p.layout_active()
+    p
+}
+
+priv fn press_text(mut p: Pager, text: str) {
+    for i in 0..text.len() {
+        let ch: str = text[i..i + 1].clone()
+        let _ = p.handle_key(kchar(ch))
+    }
+}
+
+priv fn assert_message(option: Option<str>, want: str) {
+    match option {
+        .Some(message) => assert message == want,
+        .None => assert false,
+    }
+}
+
+priv fn status_plain(p: Pager) -> str {
+    let raw: str = p.status_bar()
+    assert raw.starts_with("\x1b[7m")
+    assert raw.ends_with("\x1b[0m")
+    let inner: str = raw[4..raw.len() - 4].clone()
+    inner.trim_end()
+}
+
+priv fn line_with(lines: [Line], needle: str) -> u64 {
+    for i in 0..lines.len() {
+        if lines[i].plain.contains(needle) {
+            return i
+        }
+    }
+    assert false
+    0
+}
+
+priv fn assert_selected_link(tab: Tab, href: str) {
+    match tab.selected_link {
+        .Some(link) => assert link.href == href,
+        .None => assert false,
+    }
+}
+
+priv layer TestTerminalHost: mdview.term.TerminalHost {
+    fn stdin_is_terminal() -> bool { false }
+    fn stdout_is_terminal() -> bool { false }
+    fn ignore_sigpipe() {}
+    fn enter(mut t: mdview.term.Terminal) -> bool {
+        let _ = t
+        true
+    }
+    fn leave(mut t: mdview.term.Terminal) { let _ = t }
+    fn set_mouse(mut t: mdview.term.Terminal, on: bool) {
+        let _ = t
+        let _ = on
+    }
+    fn size(mut t: mdview.term.Terminal) -> mdview.term.TermSize {
+        let _ = t
+        mdview.term.TermSize { rows: 24, cols: 80 }
+    }
+    fn write(mut t: mdview.term.Terminal, bytes: [u8]) -> bool {
+        let _ = t
+        let _ = bytes
+        true
+    }
+    fn wait(mut t: mdview.term.Terminal, timeout_ns: i64) -> mdview.term.WaitEvents {
+        let _ = t
+        let _ = timeout_ns
+        mdview.term.WaitEvents {
+            input: false,
+            resize: false,
+            signal: 0,
+            changed: [],
+            lost: [],
+            failed: false,
+        }
+    }
+    fn write_stdout(bytes: [u8]) fails { std.os.Errno } {
+        let _ = bytes
+    }
+    fn read_input(mut t: mdview.term.Terminal, mut buf: [u8]) -> mdview.term.InputRead {
+        let _ = t
+        let _ = buf
+        mdview.term.InputRead { count: 0, eof: false, failed: false }
+    }
+    fn watch(mut t: mdview.term.Terminal, dir: str, name: str) -> Option<u64> {
+        let _ = t
+        let _ = dir
+        let _ = name
+        .None
+    }
+    fn unwatch(mut t: mdview.term.Terminal, id: u64) {
+        let _ = t
+        let _ = id
+    }
+}
+
+priv fn status_for(name: str) -> str {
+    let pager: Pager = Pager.new()
+    pager.tabs.push(tab_with("/t/x.md", name, ""))
+    pager.cols = 120
+    pager.status_bar()
+}
+
+test "Pager status bar: does not pass terminal control sequences through from the filename" {
+    let status: str = status_for("safe\x1b]0;spoofed\x07.md")
+    assert !status.contains("\x1b]0;spoofed\x07")
+}
+
+test "Pager status bar: does not pass newlines through from the filename" {
+    let status: str = status_for("first line\nspoofed line.md")
+    assert !status.contains("\n")
+}
+
+test "Pager key handling: scroll keys update active tab without a terminal" {
+    let pager: Pager = Pager.new()
+    pager.tabs.push(tab_with("/t/long.md", "long.md", "line\n\nline\n\nline\n"))
+    pager.rows = 4
+    pager.cols = 80
+    pager.layout_active()
+    assert pager.tabs[0].max_offset() > 0
+    let down: Key = Key { name: .Char, ch: "j", x: 0, y: 0 }
+    assert pager.handle_key(down) is PagerAction.None
+    assert pager.tabs[0].offset == 1
+    let end: Key = Key { name: .End, ch: "", x: 0, y: 0 }
+    let _ = pager.handle_key(end)
+    assert pager.tabs[0].offset == pager.tabs[0].max_offset()
+}
+
+test "Pager key handling: mouse toggle returns SetMouse action" {
+    let pager: Pager = Pager.new()
+    pager.tabs.push(tab_with("/t/a.md", "a.md", "x"))
+    let toggle: Key = Key { name: .Char, ch: "m", x: 0, y: 0 }
+    match pager.handle_key(toggle) {
+        .SetMouse { on } => assert !on,
+        _ => assert false,
+    }
+    assert !pager.mouse
+    assert pager.message is .Some("Mouse off (text selection enabled)")
+}
+
+test "Pager view keys: scrolling keys, pages, ends and wheel" {
+    let p: Pager = pager_one(
+        "/t/doc.md",
+        "doc.md",
+        "p0\n\np1\n\np2\n\np3\n\np4\n\np5\n\np6\n\np7\n\np8\n\np9\n\np10\n\np11\n",
+        8,
+        40,
+    )
+    assert p.view_rows() == 7
+    let max: u64 = p.tabs[0].max_offset()
+    assert max > 8
+    assert p.handle_key(kchar("j")) is PagerAction.None
+    assert p.tabs[0].offset == 1
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.tabs[0].offset == 2
+    assert p.handle_key(knamed(.WheelDown)) is PagerAction.None
+    assert p.tabs[0].offset == 5
+    assert p.handle_key(knamed(.WheelUp)) is PagerAction.None
+    assert p.tabs[0].offset == 2
+    assert p.handle_key(kchar("k")) is PagerAction.None
+    assert p.tabs[0].offset == 1
+    assert p.handle_key(knamed(.Up)) is PagerAction.None
+    assert p.tabs[0].offset == 0
+    assert p.handle_key(kchar("k")) is PagerAction.None
+    assert p.tabs[0].offset == 0
+    assert p.handle_key(kchar("d")) is PagerAction.None
+    assert p.tabs[0].offset == 3
+    assert p.handle_key(kchar("u")) is PagerAction.None
+    assert p.tabs[0].offset == 0
+    assert p.handle_key(kchar("f")) is PagerAction.None
+    assert p.tabs[0].offset == 7
+    assert p.handle_key(kchar(" ")) is PagerAction.None
+    assert p.tabs[0].offset == 14
+    assert p.handle_key(kchar("b")) is PagerAction.None
+    assert p.tabs[0].offset == 7
+    assert p.handle_key(knamed(.PageDown)) is PagerAction.None
+    assert p.tabs[0].offset == 14
+    assert p.handle_key(knamed(.PageUp)) is PagerAction.None
+    assert p.tabs[0].offset == 7
+    assert p.handle_key(kchar("G")) is PagerAction.None
+    assert p.tabs[0].offset == max
+    assert p.handle_key(kchar("g")) is PagerAction.None
+    assert p.tabs[0].offset == 0
+    assert p.handle_key(knamed(.End)) is PagerAction.None
+    assert p.tabs[0].offset == max
+    assert p.handle_key(knamed(.Home)) is PagerAction.None
+    assert p.tabs[0].offset == 0
+    assert p.handle_key(knamed(.WheelDown)) is PagerAction.None
+    assert p.tabs[0].offset == 3
+    assert p.handle_key(knamed(.Left)) is PagerAction.None
+    assert p.tabs[0].offset == 3
+    assert p.handle_key(knamed(.Right)) is PagerAction.None
+    assert p.tabs[0].offset == 3
+    assert p.handle_key(kchar("z")) is PagerAction.None
+    assert p.tabs[0].offset == 3
+    assert p.handle_key(kchar("0")) is PagerAction.None
+    assert p.tabs[0].offset == 3
+}
+
+test "Pager view keys: table wrap and mouse toggles" {
+    let p: Pager = pager_one(
+        "/t/doc.md",
+        "doc.md",
+        "| a | b |\n|---|---|\n| long text | other |\n",
+        8,
+        30,
+    )
+    assert !p.wrap_tables
+    assert p.handle_key(kchar("t")) is PagerAction.None
+    assert p.wrap_tables
+    assert_message(p.message, "Tables: wrapped")
+    assert p.handle_key(kchar("t")) is PagerAction.None
+    assert !p.wrap_tables
+    assert_message(p.message, "Tables: one line per row")
+    match p.handle_key(kchar("m")) {
+        .SetMouse { on } => assert !on,
+        _ => assert false,
+    }
+    assert !p.mouse
+    assert_message(p.message, "Mouse off (text selection enabled)")
+    match p.handle_key(kchar("m")) {
+        .SetMouse { on } => assert on,
+        _ => assert false,
+    }
+    assert p.mouse
+    assert_message(p.message, "Mouse on")
+    p.message = .Some("stale")
+    let _ = p.handle_key(kchar("z"))
+    assert p.message is .None
+}
+
+test "Pager search: forward search, n/N wrapping, and highlighted frame" {
+    let p: Pager = pager_one(
+        "/t/doc.md",
+        "doc.md",
+        "alpha one\n\nmiddle target\n\nalpha two\n\nalpha three\n",
+        6,
+        80,
+    )
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    assert p.mode is .SearchInput
+    assert p.search_dir == 1
+    assert p.input == ""
+    press_text(mut p, "alpha")
+    assert p.mode is .SearchInput
+    assert p.input == "alpha"
+    assert status_plain(p) == "/alpha▌"
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+    assert p.mode is .View
+    assert p.tabs[0].query == "alpha"
+    assert p.tabs[0].matches.len() == 3
+    assert p.tabs[0].current == 0
+    assert p.tabs[0].offset == 0
+    assert p.message is .None
+    assert status_plain(p) ==
+        " doc.md  71%  match 1/3 (n/N)  ·  j/k scroll · / search · o open · q quit"
+    let frame: str = p.frame().to_str() ?? ""
+    assert frame.contains("\x1b[1;7malpha\x1b[0m one")
+    assert frame.contains("\x1b[2;7malpha\x1b[0m two")
+    assert !frame.contains("\x1b[1;7malpha\x1b[0m three")
+
+    assert p.handle_key(kchar("n")) is PagerAction.None
+    assert p.tabs[0].current == 1
+    assert p.tabs[0].offset == 0
+    assert p.message is .None
+    assert status_plain(p).contains("match 2/3")
+    assert p.handle_key(kchar("n")) is PagerAction.None
+    assert p.tabs[0].current == 2
+    assert p.tabs[0].offset == 2
+    assert status_plain(p).contains("match 3/3")
+    let frame3: str = p.frame().to_str() ?? ""
+    assert frame3.contains("\x1b[1;7malpha\x1b[0m three")
+    assert p.handle_key(kchar("n")) is PagerAction.None
+    assert p.tabs[0].current == 0
+    assert p.tabs[0].offset == 0
+    assert status_plain(p).contains("match 1/3")
+    assert p.handle_key(kchar("N")) is PagerAction.None
+    assert p.tabs[0].current == 2
+    assert p.tabs[0].offset == 2
+    assert status_plain(p).contains("match 3/3")
+    assert p.handle_key(kchar("N")) is PagerAction.None
+    assert p.tabs[0].current == 1
+    assert p.tabs[0].offset == 2
+    assert status_plain(p).contains("match 2/3")
+    assert p.handle_key(kchar("N")) is PagerAction.None
+    assert p.tabs[0].current == 0
+    assert p.tabs[0].offset == 0
+    assert status_plain(p).contains("match 1/3")
+}
+
+test "Pager search: backward search wraps and n follows search direction" {
+    let p: Pager = pager_one(
+        "/t/doc.md",
+        "doc.md",
+        "intro\n\nalpha two\n\nmiddle\n\nalpha four\n\nalpha six\n",
+        6,
+        80,
+    )
+    let first_line: u64 = line_with(p.tabs[0].lines.view_of(), "alpha two")
+    let second_line: u64 = line_with(p.tabs[0].lines.view_of(), "alpha four")
+    let third_line: u64 = line_with(p.tabs[0].lines.view_of(), "alpha six")
+    assert first_line > 0
+    assert p.tabs[0].max_offset() > 0
+    assert p.handle_key(kchar("?")) is PagerAction.None
+    assert p.mode is .SearchInput
+    assert p.search_dir == -1
+    press_text(mut p, "alpha")
+    assert status_plain(p) == "?alpha▌"
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+    assert p.mode is .View
+    assert p.tabs[0].matches.len() == 3
+    assert p.tabs[0].current == 2
+    assert p.tabs[0].search_dir == -1
+    let max: u64 = p.tabs[0].max_offset()
+    assert p.tabs[0].offset == max
+    assert p.tabs[0].offset + p.view_rows() > third_line
+    assert status_plain(p).contains("match 3/3")
+
+    assert p.handle_key(kchar("n")) is PagerAction.None
+    assert p.tabs[0].current == 1
+    assert p.tabs[0].offset == max
+    assert status_plain(p).contains("match 2/3")
+    assert p.handle_key(kchar("n")) is PagerAction.None
+    assert p.tabs[0].current == 0
+    assert p.tabs[0].offset == 1
+    assert p.tabs[0].offset <= first_line
+    assert first_line < p.tabs[0].offset + p.view_rows()
+    assert status_plain(p).contains("match 1/3")
+    assert p.handle_key(kchar("n")) is PagerAction.None
+    assert p.tabs[0].current == 2
+    assert p.tabs[0].offset == max
+    assert status_plain(p).contains("match 3/3")
+
+    assert p.handle_key(kchar("N")) is PagerAction.None
+    assert p.tabs[0].current == 0
+    assert p.tabs[0].offset == 1
+    assert status_plain(p).contains("match 1/3")
+    assert p.handle_key(kchar("N")) is PagerAction.None
+    assert p.tabs[0].current == 1
+    assert p.tabs[0].offset == max
+    assert p.tabs[0].offset <= second_line
+    assert second_line < p.tabs[0].offset + p.view_rows()
+    assert status_plain(p).contains("match 2/3")
+    assert p.handle_key(kchar("N")) is PagerAction.None
+    assert p.tabs[0].current == 2
+    assert p.tabs[0].offset == max
+    assert status_plain(p).contains("match 3/3")
+}
+
+test "Pager search: failed and empty queries report messages" {
+    let p: Pager = pager_one("/t/doc.md", "doc.md", "alpha\n\nbeta\n", 6, 80)
+    assert p.handle_key(kchar("n")) is PagerAction.None
+    assert_message(p.message, "No search active")
+    assert p.handle_key(kchar("N")) is PagerAction.None
+    assert_message(p.message, "No search active")
+
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    press_text(mut p, "zzz")
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+    assert p.mode is .View
+    assert_message(p.message, "Pattern not found: zzz")
+    assert p.tabs[0].query == ""
+    assert p.tabs[0].matches.len() == 0
+    assert p.tabs[0].current == -1
+    assert status_plain(p) == " Pattern not found: zzz"
+    assert p.handle_key(kchar("n")) is PagerAction.None
+    assert_message(p.message, "No search active")
+
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    press_text(mut p, "beta")
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+    assert p.tabs[0].query == "beta"
+    assert p.tabs[0].matches.len() == 1
+    assert status_plain(p).contains("match 1/1")
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+    assert p.mode is .View
+    assert p.message is .None
+    assert p.tabs[0].query == ""
+    assert p.tabs[0].matches.len() == 0
+    assert p.tabs[0].current == -1
+    assert !status_plain(p).contains("match")
+}
+
+test "Pager search prompt: history, drafts, editing and Escape" {
+    let p: Pager = pager_one("/t/doc.md", "doc.md", "alpha\n\nbeta\n", 6, 80)
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    press_text(mut p, "alpha")
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    press_text(mut p, "beta")
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    press_text(mut p, "draft")
+    assert p.input == "draft"
+    assert p.handle_key(knamed(.Up)) is PagerAction.None
+    assert p.input == "beta"
+    assert p.handle_key(knamed(.Up)) is PagerAction.None
+    assert p.input == "alpha"
+    assert p.handle_key(knamed(.Up)) is PagerAction.None
+    assert p.input == "alpha"
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.input == "beta"
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.input == "draft"
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.input == "draft"
+    assert p.mode is .SearchInput
+
+    assert p.handle_key(knamed(.Up)) is PagerAction.None
+    assert p.input == "beta"
+    press_text(mut p, "x")
+    assert p.input == "betax"
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.input == "betax"
+    assert p.handle_key(knamed(.Up)) is PagerAction.None
+    assert p.input == "beta"
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.input == "betax"
+
+    let _ = p.handle_key(knamed(.CtrlU))
+    assert p.input == ""
+    assert p.mode is .SearchInput
+    assert status_plain(p) == "/▌"
+    assert p.handle_key(knamed(.Backspace)) is PagerAction.None
+    assert p.mode is .View
+    assert p.tabs[0].query == "beta"
+
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    assert p.input == ""
+    press_text(mut p, "alpha")
+    assert p.handle_key(knamed(.Escape)) is PagerAction.None
+    assert p.mode is .View
+    assert p.tabs[0].query == "beta"
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    assert p.input == ""
+    assert p.handle_key(knamed(.Up)) is PagerAction.None
+    assert p.input == "beta"
+    assert p.handle_key(knamed(.Tab)) is PagerAction.None
+    assert p.mode is .SearchInput
+    assert p.input == "beta"
+    assert p.handle_key(knamed(.Left)) is PagerAction.None
+    assert p.mode is .SearchInput
+}
+
+test "Pager search: Escape in view clears matches and selected link" {
+    let p: Pager = pager_one(
+        "/t/doc.md",
+        "doc.md",
+        "alpha [link](a.md)\n",
+        5,
+        80,
+    )
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    press_text(mut p, "alpha")
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+    assert p.tabs[0].query == "alpha"
+    assert p.tabs[0].matches.len() == 1
+    assert p.handle_key(knamed(.Tab)) is PagerAction.None
+    assert_selected_link(p.tabs[0], "a.md")
+    let before: str = p.frame().to_str() ?? ""
+    assert before.contains("\x1b[1;7m")
+    assert p.handle_key(knamed(.Escape)) is PagerAction.None
+    assert p.tabs[0].query == ""
+    assert p.tabs[0].matches.len() == 0
+    assert p.tabs[0].current == -1
+    assert p.tabs[0].selected_link is .None
+    let after: str = p.frame().to_str() ?? ""
+    assert !after.contains("\x1b[1;7m")
+    assert !after.contains("\x1b[2;7m")
+}
+
+test "Pager links: Tab/BackTab cycle, Enter opens, Escape clears, no links" {
+    let p: Pager = pager_one(
+        "/t/doc.md",
+        "doc.md",
+        "first [one](one.md)\n\n[two](two.md)\n\n[three](three.md)\n",
+        5,
+        80,
+    )
+    assert p.handle_key(knamed(.Tab)) is PagerAction.None
+    assert_selected_link(p.tabs[0], "one.md")
+    assert p.message is .None
+    assert p.handle_key(knamed(.Tab)) is PagerAction.None
+    assert_selected_link(p.tabs[0], "two.md")
+    assert p.handle_key(knamed(.BackTab)) is PagerAction.None
+    assert_selected_link(p.tabs[0], "one.md")
+    match p.handle_key(knamed(.Enter)) {
+        .OpenLink { href, from_file } => {
+            assert href == "one.md"
+            assert from_file == "/t/doc.md"
+        },
+        _ => assert false,
+    }
+    assert p.message is .None
+    assert p.handle_key(knamed(.Escape)) is PagerAction.None
+    assert p.tabs[0].selected_link is .None
+
+    assert p.handle_key(kchar("G")) is PagerAction.None
+    assert p.tabs[0].offset == p.tabs[0].max_offset()
+    assert p.handle_key(knamed(.BackTab)) is PagerAction.None
+    assert_selected_link(p.tabs[0], "three.md")
+    match p.handle_key(knamed(.Enter)) {
+        .OpenLink { href, from_file } => {
+            assert href == "three.md"
+            assert from_file == "/t/doc.md"
+        },
+        _ => assert false,
+    }
+    assert p.handle_key(knamed(.Tab)) is PagerAction.None
+    assert_selected_link(p.tabs[0], "one.md")
+    assert p.tabs[0].offset == 0
+    assert p.handle_key(knamed(.BackTab)) is PagerAction.None
+    assert_selected_link(p.tabs[0], "three.md")
+    assert p.tabs[0].offset == p.tabs[0].max_offset()
+    assert p.handle_key(knamed(.Escape)) is PagerAction.None
+    assert p.tabs[0].selected_link is .None
+
+    let no_links: Pager = pager_one("/t/plain.md", "plain.md", "plain\n", 5, 80)
+    assert no_links.handle_key(knamed(.Enter)) is PagerAction.None
+    let _ = no_links.handle_key(knamed(.Tab))
+    assert_message(no_links.message, "No links in this document")
+    assert no_links.tabs[0].selected_link is .None
+    let _ = no_links.handle_key(knamed(.BackTab))
+    assert_message(no_links.message, "No links in this document")
+}
+
+test "Pager tabs: bracket keys, digits and tab-bar clicks switch" {
+    let p: Pager = Pager.new()
+    p.rows = 6
+    p.cols = 80
+    p.tabs.push(tab_with("/p/a.md", "a.md", "a"))
+    p.tabs.push(tab_with("/p/b.md", "b.md", "b"))
+    p.tabs.push(tab_with("/p/c.md", "c.md", "c"))
+    p.layout_active()
+    assert p.tab_count() == 3
+    assert p.show_tab_bar()
+    assert p.active == 0
+    assert p.handle_key(kchar("]")) is PagerAction.None
+    assert p.active == 1
+    assert p.handle_key(kchar("]")) is PagerAction.None
+    assert p.active == 2
+    assert p.handle_key(kchar("]")) is PagerAction.None
+    assert p.active == 0
+    assert p.handle_key(kchar("[")) is PagerAction.None
+    assert p.active == 2
+    assert p.handle_key(kchar("[")) is PagerAction.None
+    assert p.active == 1
+    assert p.handle_key(kchar("[")) is PagerAction.None
+    assert p.active == 0
+    assert p.handle_key(kchar("2")) is PagerAction.None
+    assert p.active == 1
+    assert p.handle_key(kchar("3")) is PagerAction.None
+    assert p.active == 2
+    assert p.handle_key(kchar("1")) is PagerAction.None
+    assert p.active == 0
+    assert p.handle_key(kchar("9")) is PagerAction.None
+    assert p.active == 0
+    assert p.handle_key(kchar("0")) is PagerAction.None
+    assert p.active == 0
+
+    let frame: str = p.frame().to_str() ?? ""
+    assert frame.contains(" 1:a.md ")
+    assert frame.contains(" 2:b.md ")
+    assert frame.contains(" 3:c.md ")
+    assert status_plain(p).starts_with(" [1/3] a.md  100%  ·  [ ] tabs")
+    let bar: TabBar = p.tab_bar()
+    let hit2: TabHit = bar.hits[2]
+    assert p.handle_key(kclick(hit2.start + 1, 1)) is PagerAction.None
+    assert p.active == 2
+    let bar2: TabBar = p.tab_bar()
+    let hit0: TabHit = bar2.hits[0]
+    let gap_x: u64 = hit0.end + 1
+    let gap_hit: bool = false
+    for hit in bar2.hits {
+        if gap_x - 1 >= hit.start && gap_x - 1 < hit.end {
+            gap_hit = true
+        }
+    }
+    assert !gap_hit
+    assert p.handle_key(kclick(gap_x, 1)) is PagerAction.None
+    assert p.active == 2
+    let bar3: TabBar = p.tab_bar()
+    let hit1: TabHit = bar3.hits[1]
+    assert p.handle_key(kclick(hit1.start + 1, 1)) is PagerAction.None
+    assert p.active == 1
+    assert p.handle_key(kclick(hit1.start + 1, 2)) is PagerAction.None
+    assert p.active == 1
+
+    let nine: Pager = Pager.new()
+    nine.rows = 6
+    nine.cols = 80
+    for i in 0..9 {
+        let name: str = "t"
+        let text: str = std.text.from_scalar((49 + i.to_u32()))
+        let n: str = std.text.with_capacity(name.len() + text.len())
+        n.push(name)
+        n.push(text)
+        n.push(".md")
+        let path: str = std.text.with_capacity(3 + n.len())
+        path.push("/p/")
+        path.push(n)
+        nine.tabs.push(tab_with(path, n, "x"))
+    }
+    nine.layout_active()
+    for i in 0..9 {
+        let digit: str = std.text.from_scalar((49 + i.to_u32()))
+        assert nine.handle_key(kchar(digit)) is PagerAction.None
+        assert nine.active == i
+    }
+}
+
+test "Pager tabs: closing the active tab, pending unwatch and last tab quits" {
+    let p: Pager = Pager.new()
+    p.rows = 6
+    p.cols = 80
+    p.tabs.push(tab_with("/p/a.md", "a.md", "a"))
+    p.tabs.push(tab_with("/p/b.md", "b.md", "b"))
+    p.tabs.push(tab_with("/p/c.md", "c.md", "c"))
+    p.layout_active()
+    p.active = 1
+    p.tabs[1].watch_id = .Some(42)
+    assert p.handle_key(kchar("q")) is PagerAction.None
+    assert p.tab_count() == 2
+    assert p.active == 1
+    assert p.tabs[p.active].name == "c.md"
+    assert p.pending_unwatch.len() == 1
+    assert p.pending_unwatch[0] == 42
+    assert p.handle_key(kchar("q")) is PagerAction.None
+    assert p.tab_count() == 1
+    assert p.active == 0
+    assert p.tabs[0].name == "a.md"
+    assert p.handle_key(kchar("q")) is PagerAction.Quit
+    assert p.tab_count() == 0
+
+    let last: Pager = Pager.new()
+    last.rows = 6
+    last.cols = 80
+    last.tabs.push(tab_with("/p/a.md", "a.md", "a"))
+    last.tabs.push(tab_with("/p/b.md", "b.md", "b"))
+    last.layout_active()
+    last.active = 1
+    assert last.handle_key(kchar("q")) is PagerAction.None
+    assert last.tab_count() == 1
+    assert last.active == 0
+    assert last.tabs[0].name == "a.md"
+}
+
+test "Pager tabs: O opens the picker for the active file's folder" {
+    let p: Pager = pager_one("/p/docs/current.md", "current.md", "doc", 6, 80)
+    match p.handle_key(kchar("O")) {
+        .OpenPicker { dir, select } => {
+            assert dir == "/p/docs"
+            assert select == ""
+        },
+        _ => assert false,
+    }
+    assert p.mode is .View
+}
+
+test "Pager picker: navigation keys and actions" {
+    let p: Pager = pager_one("/p/docs/a.md", "a.md", "doc", 6, 60)
+    let entries: Vec<DirEntry> = [
+        DirEntry { name: "alpha.md", is_dir: false },
+        DirEntry { name: "beta.md", is_dir: false },
+        DirEntry { name: "sub", is_dir: true },
+        DirEntry { name: "z.md", is_dir: false },
+    ]
+    p.set_picker("/p/docs", "p/docs", move entries, "")
+    assert p.mode is .Picker
+    assert p.picker.entries.len() == 5
+    assert p.picker.entries[0].name == ".."
+    assert p.picker.entries[0].is_dir
+    assert p.picker.filter == ""
+    assert !p.picker.filtering
+    assert p.picker.selected == 0
+    assert status_plain(p) == " j/k move · Enter open · h parent · / filter · Esc cancel"
+
+    assert p.handle_key(kchar("j")) is PagerAction.None
+    assert p.picker.selected == 1
+    assert p.handle_key(kchar("j")) is PagerAction.None
+    assert p.picker.selected == 2
+    assert p.handle_key(kchar("k")) is PagerAction.None
+    assert p.picker.selected == 1
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.picker.selected == 2
+    assert p.handle_key(knamed(.Up)) is PagerAction.None
+    assert p.picker.selected == 1
+    assert p.handle_key(knamed(.WheelDown)) is PagerAction.None
+    assert p.picker.selected == 2
+    assert p.handle_key(knamed(.WheelUp)) is PagerAction.None
+    assert p.picker.selected == 1
+    assert p.handle_key(kchar("G")) is PagerAction.None
+    assert p.picker.selected == 4
+    assert p.handle_key(kchar("j")) is PagerAction.None
+    assert p.picker.selected == 4
+    assert p.handle_key(kchar("g")) is PagerAction.None
+    assert p.picker.selected == 0
+    assert p.handle_key(kchar("k")) is PagerAction.None
+    assert p.picker.selected == 0
+    assert p.handle_key(knamed(.End)) is PagerAction.None
+    assert p.picker.selected == 4
+    assert p.handle_key(knamed(.Home)) is PagerAction.None
+    assert p.picker.selected == 0
+    assert p.handle_key(knamed(.PageDown)) is PagerAction.None
+    assert p.picker.selected == 4
+    assert p.handle_key(knamed(.PageUp)) is PagerAction.None
+    assert p.picker.selected == 0
+    assert p.handle_key(knamed(.Tab)) is PagerAction.None
+    assert p.picker.selected == 0
+    assert p.handle_key(knamed(.BackTab)) is PagerAction.None
+    assert p.picker.selected == 0
+    assert p.handle_key(kchar("x")) is PagerAction.None
+    assert p.picker.selected == 0
+
+    match p.handle_key(kchar("h")) {
+        .OpenPicker { dir, select } => {
+            assert dir == "/p"
+            assert select == "docs"
+        },
+        _ => assert false,
+    }
+    match p.handle_key(knamed(.Left)) {
+        .OpenPicker { dir, select } => {
+            assert dir == "/p"
+            assert select == "docs"
+        },
+        _ => assert false,
+    }
+    match p.handle_key(knamed(.Backspace)) {
+        .OpenPicker { dir, select } => {
+            assert dir == "/p"
+            assert select == "docs"
+        },
+        _ => assert false,
+    }
+    match p.handle_key(kchar("l")) {
+        .OpenPicker { dir, select } => {
+            assert dir == "/p"
+            assert select == "docs"
+        },
+        _ => assert false,
+    }
+    match p.handle_key(knamed(.Right)) {
+        .OpenPicker { dir, select } => {
+            assert dir == "/p"
+            assert select == "docs"
+        },
+        _ => assert false,
+    }
+
+    p.picker.selected = 1
+    match p.handle_key(kchar("l")) {
+        .OpenFile { path } => assert path == "/p/docs/alpha.md",
+        _ => assert false,
+    }
+    assert p.mode is .View
+
+    p.set_picker("/p/docs", "p/docs", [
+        DirEntry { name: "alpha.md", is_dir: false },
+        DirEntry { name: "sub", is_dir: true },
+    ], "")
+    p.picker.selected = 2
+    match p.handle_key(knamed(.Enter)) {
+        .OpenPicker { dir, select } => {
+            assert dir == "/p/docs/sub"
+            assert select == ""
+        },
+        _ => assert false,
+    }
+    assert p.mode is .Picker
+    assert p.handle_key(kchar("q")) is PagerAction.None
+    assert p.mode is .View
+    p.set_picker("/p/docs", "p/docs", [], "")
+    assert p.handle_key(knamed(.Escape)) is PagerAction.None
+    assert p.mode is .View
+}
+
+test "Pager picker: filter editing, no matches, Escape and Backspace" {
+    let p: Pager = pager_one("/p/docs/a.md", "a.md", "doc", 6, 60)
+    let entries: Vec<DirEntry> = [
+        DirEntry { name: "alpha.md", is_dir: false },
+        DirEntry { name: "alphabet.markdown", is_dir: false },
+        DirEntry { name: "Beta.md", is_dir: false },
+        DirEntry { name: "sub", is_dir: true },
+        DirEntry { name: "z.md", is_dir: false },
+    ]
+    p.set_picker("/p/docs", "p/docs", move entries, "")
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    assert p.picker.filtering
+    assert p.picker.filter == ""
+    assert status_plain(p) == "Filter: ▌"
+    press_text(mut p, "AL")
+    assert p.picker.filter == "AL"
+    assert p.picker.selected == 0
+    assert p.picker.top == 0
+    assert status_plain(p) == "Filter: AL▌"
+    let frame: str = p.frame().to_str() ?? ""
+    assert frame.contains("alpha.md")
+    assert frame.contains("alphabet.markdown")
+    assert !frame.contains("Beta.md")
+    assert !frame.contains("../")
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.picker.selected == 1
+    assert p.picker.filter == "AL"
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.picker.selected == 1
+    assert p.handle_key(knamed(.Up)) is PagerAction.None
+    assert p.picker.selected == 0
+    match p.handle_key(knamed(.Enter)) {
+        .OpenFile { path } => assert path == "/p/docs/alpha.md",
+        _ => assert false,
+    }
+    assert p.mode is .View
+
+    p.set_picker("/p/docs", "p/docs", [
+        DirEntry { name: "alpha.md", is_dir: false },
+        DirEntry { name: "alphabet.markdown", is_dir: false },
+        DirEntry { name: "Beta.md", is_dir: false },
+    ], "")
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    press_text(mut p, "AL")
+    assert p.handle_key(kchar("j")) is PagerAction.None
+    assert p.picker.filter == "ALj"
+    assert p.picker.selected == 0
+    assert p.handle_key(knamed(.Backspace)) is PagerAction.None
+    assert p.picker.filter == "AL"
+    assert p.picker.filtering
+    assert p.picker.selected == 0
+    assert p.handle_key(knamed(.Backspace)) is PagerAction.None
+    assert p.picker.filter == "A"
+    assert p.picker.filtering
+    assert p.picker.selected == 0
+    assert p.handle_key(knamed(.CtrlU)) is PagerAction.None
+    assert p.picker.filter == ""
+    assert p.picker.filtering
+    assert p.picker.selected == 0
+    assert p.handle_key(knamed(.Backspace)) is PagerAction.None
+    assert !p.picker.filtering
+    assert p.mode is .Picker
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    assert p.picker.filtering
+    press_text(mut p, "zz")
+    assert p.picker.filter == "zz"
+    let none_frame: str = p.frame().to_str() ?? ""
+    assert none_frame.contains("\x1b[2m  (no matches)\x1b[0m")
+    assert !none_frame.contains("alpha.md")
+    assert status_plain(p) == "Filter: zz▌"
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+    assert p.mode is .Picker
+    assert p.handle_key(kchar("l")) is PagerAction.None
+    assert p.mode is .Picker
+    assert p.handle_key(knamed(.Escape)) is PagerAction.None
+    assert p.picker.filter == ""
+    assert !p.picker.filtering
+    assert p.mode is .Picker
+    assert status_plain(p) == " j/k move · Enter open · h parent · / filter · Esc cancel"
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    press_text(mut p, "a")
+    assert p.handle_key(knamed(.Escape)) is PagerAction.None
+    assert p.picker.filter == ""
+    assert !p.picker.filtering
+    assert p.mode is .Picker
+    assert p.handle_key(knamed(.Escape)) is PagerAction.None
+    assert p.mode is .View
+}
+
+test "Pager picker: empty folder, root and no matches frame" {
+    let p: Pager = pager_one("/p/empty/a.md", "a.md", "doc", 5, 50)
+    p.set_picker("/p/empty", "empty", [], "")
+    assert p.mode is .Picker
+    assert p.picker.entries.len() == 1
+    assert p.picker.entries[0].name == ".."
+    assert p.picker.entries[0].is_dir
+    let frame: str = p.frame().to_str() ?? ""
+    assert frame.contains("\x1b[1mOpen a file in empty/\x1b[0m")
+    assert frame.contains("  ../")
+    assert !frame.contains("(no matches)")
+
+    p.set_picker("/", "/", [], "")
+    assert p.mode is .Picker
+    assert p.picker.entries.len() == 0
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+    assert p.mode is .Picker
+    assert p.handle_key(kchar("l")) is PagerAction.None
+    assert p.mode is .Picker
+    let root_frame: str = p.frame().to_str() ?? ""
+    assert root_frame.contains("\x1b[1mOpen a file in //\x1b[0m")
+    assert root_frame.contains("\x1b[2m  (no matches)\x1b[0m")
+
+    p.set_picker("/p/empty", "empty", [], "")
+    assert p.handle_key(kchar("/")) is PagerAction.None
+    press_text(mut p, "x")
+    assert p.picker.filtering
+    assert p.picker.filter == "x"
+    let filter_frame: str = p.frame().to_str() ?? ""
+    assert filter_frame.contains("\x1b[2m  (no matches)\x1b[0m")
+    assert status_plain(p) == "Filter: x▌"
+}
+
+test "Pager picker: clicks on header, entries and tab bar" {
+    let p: Pager = Pager.new()
+    p.rows = 7
+    p.cols = 60
+    p.tabs.push(tab_with("/p/a.md", "a.md", "doc a"))
+    p.tabs.push(tab_with("/p/b.md", "b.md", "doc b"))
+    p.layout_active()
+    let entries: Vec<DirEntry> = [
+        DirEntry { name: "alpha.md", is_dir: false },
+        DirEntry { name: "sub", is_dir: true },
+    ]
+    p.set_picker("/p/docs", "p/docs", move entries, "")
+    assert p.mode is .Picker
+    assert p.picker.entries.len() == 3
+    assert p.handle_key(kclick(2, 2)) is PagerAction.None
+    assert p.mode is .Picker
+    assert p.picker.selected == 0
+    match p.handle_key(kclick(2, 3)) {
+        .OpenPicker { dir, select } => {
+            assert dir == "/p"
+            assert select == "docs"
+        },
+        _ => assert false,
+    }
+    assert p.mode is .Picker
+    assert p.picker.selected == 0
+    match p.handle_key(kclick(2, 4)) {
+        .OpenFile { path } => assert path == "/p/docs/alpha.md",
+        _ => assert false,
+    }
+    assert p.mode is .View
+    assert p.picker.selected == 1
+
+    p.set_picker("/p/docs", "p/docs", [
+        DirEntry { name: "alpha.md", is_dir: false },
+        DirEntry { name: "sub", is_dir: true },
+    ], "")
+    match p.handle_key(kclick(2, 5)) {
+        .OpenPicker { dir, select } => {
+            assert dir == "/p/docs/sub"
+            assert select == ""
+        },
+        _ => assert false,
+    }
+    assert p.mode is .Picker
+    assert p.picker.selected == 2
+    let below: PagerAction = p.handle_key(kclick(2, 6))
+    assert below is PagerAction.None
+
+    let bar: TabBar = p.tab_bar()
+    let hit1: TabHit = bar.hits[1]
+    assert p.handle_key(kclick(hit1.start + 1, 1)) is PagerAction.None
+    assert p.active == 1
+    assert p.mode is .View
+    assert !p.picker.filtering
+    let view_frame: str = p.frame().to_str() ?? ""
+    assert !view_frame.contains("Open a file in")
+    assert view_frame.contains("doc b")
+}
+
+test "Pager picker: wheel, page and Home/End move through filtered entries" {
+    let p: Pager = pager_one("/p/docs/a.md", "a.md", "doc", 6, 60)
+    let entries: Vec<DirEntry> = Vec.with_capacity(20)
+    for i in 0..20 {
+        let name: str = "f"
+        std.text.push_u64(mut name, i)
+        name.push(".md")
+        entries.push(DirEntry { name, is_dir: false })
+    }
+    p.set_picker("/p/docs", "p/docs", move entries, "")
+    assert p.picker.entries.len() == 21
+    assert p.handle_key(knamed(.PageDown)) is PagerAction.None
+    assert p.picker.selected == 4
+    assert p.handle_key(knamed(.PageDown)) is PagerAction.None
+    assert p.picker.selected == 8
+    assert p.handle_key(knamed(.PageUp)) is PagerAction.None
+    assert p.picker.selected == 4
+    assert p.handle_key(knamed(.End)) is PagerAction.None
+    assert p.picker.selected == 20
+    assert p.handle_key(knamed(.WheelDown)) is PagerAction.None
+    assert p.picker.selected == 20
+    assert p.handle_key(knamed(.WheelUp)) is PagerAction.None
+    assert p.picker.selected == 19
+    assert p.handle_key(knamed(.Home)) is PagerAction.None
+    assert p.picker.selected == 0
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.picker.selected == 1
+}
+
+test "Pager open prompt: editing, completion action, submit and Escape" {
+    let p: Pager = pager_one("/p/docs/current.md", "current.md", "doc", 6, 80)
+    assert p.handle_key(kchar("o")) is PagerAction.None
+    assert p.mode is .OpenInput
+    assert p.input == ""
+    assert p.candidates.len() == 0
+    assert status_plain(p) == "Open: ▌"
+    press_text(mut p, "ab")
+    assert p.mode is .OpenInput
+    assert p.input == "ab"
+    p.candidates = ["stale"]
+    let _ = p.handle_key(kchar("c"))
+    assert p.input == "abc"
+    assert p.candidates.len() == 0
+    assert p.handle_key(knamed(.Backspace)) is PagerAction.None
+    assert p.input == "ab"
+    assert p.handle_key(knamed(.CtrlU)) is PagerAction.None
+    assert p.input == ""
+    assert p.candidates.len() == 0
+    assert p.handle_key(knamed(.Backspace)) is PagerAction.None
+    assert p.mode is .View
+    assert p.input == ""
+
+    assert p.handle_key(kchar("o")) is PagerAction.None
+    press_text(mut p, "fo")
+    match p.handle_key(knamed(.Tab)) {
+        .CompleteOpenInput { input, base_dir } => {
+            assert input == "fo"
+            assert base_dir == "/p/docs"
+        },
+        _ => assert false,
+    }
+    assert p.mode is .OpenInput
+    assert p.input == "fo"
+    assert p.handle_key(knamed(.Escape)) is PagerAction.None
+    assert p.mode is .View
+
+    assert p.handle_key(kchar("o")) is PagerAction.None
+    assert p.handle_key(knamed(.Enter)) is PagerAction.None
+    assert p.mode is .View
+
+    assert p.handle_key(kchar("o")) is PagerAction.None
+    press_text(mut p, "target.md")
+    match p.handle_key(knamed(.Enter)) {
+        .SubmitOpenInput { input, base_dir } => {
+            assert input == "target.md"
+            assert base_dir == "/p/docs"
+        },
+        _ => assert false,
+    }
+    assert p.mode is .View
+
+    assert p.handle_key(kchar("o")) is PagerAction.None
+    assert p.handle_key(knamed(.Down)) is PagerAction.None
+    assert p.mode is .OpenInput
+    assert p.input == ""
+    press_text(mut p, "a")
+    let _ = p.handle_key(kchar("é"))
+    assert p.input == "aé"
+    assert p.handle_key(knamed(.Backspace)) is PagerAction.None
+    assert p.input == "a"
+}
+
+test "Pager open prompt: completion and folder picker with real files" {
+    provide { TestTerminalHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-pager-open")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let alpha: str = std.path.join(dir, "alpha.md")
+        let alphabet: str = std.path.join(dir, "alphabet.markdown")
+        let zdocs: str = std.path.join(dir, "zdocs")
+        std.sys.write_text(alpha, "# alpha\n")?
+        std.sys.write_text(alphabet, "# alphabet\n")?
+        std.sys.Fs.create_dir(zdocs)?
+        std.sys.write_text(std.path.join(zdocs, "guide.md"), "# guide\n")?
+
+        let p: Pager = Pager.new()
+        p.rows = 8
+        p.cols = 200
+        let term: mdview.term.Terminal = mdview.term.Terminal.new()
+        let errors: Vec<str> = open_initial(mut p, mut term, [alpha.clone()])
+        assert errors.len() == 0
+        assert p.tab_count() == 1
+
+        assert p.handle_key(kchar("o")) is PagerAction.None
+        press_text(mut p, "al")
+        let complete: PagerAction = p.handle_key(knamed(.Tab))
+        let quit: bool = perform_action(mut p, mut term, complete)
+        assert !quit
+        assert p.mode is .OpenInput
+        assert p.input == "alpha"
+        assert p.candidates.len() == 2
+        assert p.candidates[0] == "alpha.md"
+        assert p.candidates[1] == "alphabet.markdown"
+        assert status_plain(p) == "Open: alpha▌   alpha.md  alphabet.markdown"
+        let _ = p.handle_key(kchar("b"))
+        assert p.input == "alphab"
+        assert p.candidates.len() == 0
+        let complete2: PagerAction = p.handle_key(knamed(.Tab))
+        let quit2: bool = perform_action(mut p, mut term, complete2)
+        assert !quit2
+        assert p.mode is .OpenInput
+        assert p.input == "alphabet.markdown"
+        assert p.candidates.len() == 0
+        let submit: PagerAction = p.handle_key(knamed(.Enter))
+        let quit3: bool = perform_action(mut p, mut term, submit)
+        assert !quit3
+        assert p.mode is .View
+        assert p.tab_count() == 2
+        assert p.active == 1
+        assert p.tabs[1].abs_path == alphabet
+
+        assert p.handle_key(kchar("o")) is PagerAction.None
+        press_text(mut p, "zd")
+        let complete_dir: PagerAction = p.handle_key(knamed(.Tab))
+        let quit4: bool = perform_action(mut p, mut term, complete_dir)
+        assert !quit4
+        assert p.mode is .OpenInput
+        assert p.input == "zdocs/"
+        assert p.candidates.len() == 0
+        let submit_dir: PagerAction = p.handle_key(knamed(.Enter))
+        let quit5: bool = perform_action(mut p, mut term, submit_dir)
+        assert !quit5
+        assert p.mode is .Picker
+        assert p.picker.entries.len() == 2
+        assert p.picker.entries[0].name == ".."
+        assert p.picker.entries[0].is_dir
+        assert p.picker.entries[1].name == "guide.md"
+        assert !p.picker.entries[1].is_dir
+        assert p.picker.dir == zdocs
+        assert p.picker.display_dir == display_path(zdocs)
+        let frame: str = p.frame().to_str() ?? ""
+        assert frame.contains("Open a file in ${p.picker.display_dir}/")
+        assert frame.contains("guide.md")
+    }
+}
+
+test "Pager live reload: a lost watch is replaced by polling" {
+    provide { TestTerminalHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-pager-lost")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let one: str = std.path.join(std.r#test.TempDir.path(td), "one.md")
+        std.sys.write_text(one, "# one\n")?
+        let p: Pager = Pager.new()
+        let term: mdview.term.Terminal = mdview.term.Terminal.new()
+        assert open_initial(mut p, mut term, [one.clone()]).len() == 0
+        p.tabs[0].watch_id = .Some(7)
+        p.tabs[0].watch_poll_only = false
+
+        poll_instead(mut p, mut term, 8, 0)
+        assert !p.tabs[0].watch_poll_only
+        poll_instead(mut p, mut term, 7, 0)
+        assert p.tabs[0].watch_poll_only
+        assert p.tabs[0].watch_id is .None
+
+        std.sys.write_text(one, "# changed\n")?
+        assert !reload_tab_if_due(mut p, 0, POLL_INTERVAL_NS - 1)
+        assert !reload_tab_if_due(mut p, 0, POLL_INTERVAL_NS)
+        assert reload_tab_if_due(mut p, 0, POLL_INTERVAL_NS + FILE_DEBOUNCE_NS)
+        assert p.tabs[0].source == "# changed\n"
+    }
+}
+
+test "Pager tabs: reopening a closed file and focusing an open file" {
+    provide { TestTerminalHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-pager-tabs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let one: str = std.path.join(dir, "one.md")
+        let two: str = std.path.join(dir, "two.md")
+        std.sys.write_text(one, "# one\n")?
+        std.sys.write_text(two, "# two\n")?
+        let p: Pager = Pager.new()
+        p.rows = 8
+        p.cols = 80
+        let term: mdview.term.Terminal = mdview.term.Terminal.new()
+        let errors: Vec<str> = open_initial(mut p, mut term, [one.clone(), two.clone()])
+        assert errors.len() == 0
+        assert p.tab_count() == 2
+        assert p.active == 0
+        assert p.tabs[0].name == one
+        assert p.tabs[1].name == two
+
+        assert p.handle_key(kchar("q")) is PagerAction.None
+        assert p.tab_count() == 1
+        assert p.active == 0
+        assert p.tabs[0].abs_path == two
+
+        assert p.handle_key(kchar("o")) is PagerAction.None
+        press_text(mut p, one)
+        let submit: PagerAction = p.handle_key(knamed(.Enter))
+        let quit: bool = perform_action(mut p, mut term, submit)
+        assert !quit
+        assert p.mode is .View
+        assert p.tab_count() == 2
+        assert p.active == 1
+        assert p.tabs[0].abs_path == two
+        assert p.tabs[1].abs_path == one
+        let frame: str = p.frame().to_str() ?? ""
+        assert frame.contains("one.md")
+        assert frame.contains("two.md")
+
+        assert p.handle_key(kchar("o")) is PagerAction.None
+        press_text(mut p, two)
+        let existing: PagerAction = p.handle_key(knamed(.Enter))
+        let quit2: bool = perform_action(mut p, mut term, existing)
+        assert !quit2
+        assert p.tab_count() == 2
+        assert p.active == 0
+        assert p.tabs[0].abs_path == two
+        assert p.tabs[1].abs_path == one
+    }
+}
+
+test "Pager clicks: link on a content row opens it; plain text and outside do not" {
+    let p: Pager = pager_one(
+        "/t/doc.md",
+        "doc.md",
+        "go [here](target.md) now\n",
+        5,
+        80,
+    )
+    let ranges: Vec<LinkRange> = link_ranges(p.tabs[0].lines[0])
+    assert ranges.len() == 1
+    let before: str = p.tabs[0].lines[0].plain[0..ranges[0].start].clone()
+    let start_col: u64 = display_width(before)
+    match p.handle_key(kclick(start_col + 1, 1)) {
+        .OpenLink { href, from_file } => {
+            assert href == "target.md"
+            assert from_file == "/t/doc.md"
+        },
+        _ => assert false,
+    }
+    assert p.handle_key(kclick(1, 1)) is PagerAction.None
+    assert p.handle_key(kclick(80, 1)) is PagerAction.None
+    assert p.handle_key(kclick(start_col + 1, 5)) is PagerAction.None
+
+    p.tabs.push(tab_with("/t/two.md", "two.md", "two"))
+    p.layout_active()
+    assert p.show_tab_bar()
+    match p.handle_key(kclick(start_col + 1, 2)) {
+        .OpenLink { href, from_file } => {
+            assert href == "target.md"
+            assert from_file == "/t/doc.md"
+        },
+        _ => assert false,
+    }
+}
+
+test "Pager window: one-row terminal paints one content line and status" {
+    let p: Pager = pager_one("/t/a.md", "a.md", "one\n\n# two\n\nthree\n", 1, 20)
+    assert p.view_rows() == 1
+    assert p.tabs[0].lines.len() == 5
+    let first: str = p.frame().to_str() ?? ""
+    assert first == "\x1b[Hone\x1b[K\r\n\x1b[7m …d  20%  ·  j/k scr\x1b[0m\x1b[K"
+    assert p.handle_key(kchar("j")) is PagerAction.None
+    assert p.tabs[0].offset == 1
+    let second: str = p.frame().to_str() ?? ""
+    assert second == "\x1b[H\x1b[K\r\n\x1b[7m …d  40%  ·  j/k scr\x1b[0m\x1b[K"
+    assert p.handle_key(kchar("G")) is PagerAction.None
+    assert p.tabs[0].offset == p.tabs[0].max_offset()
+    assert p.tabs[0].offset == 4
+}
+
+test "Pager empty document: frame, status and scrolling" {
+    let p: Pager = pager_one("/t/empty.md", "empty.md", "", 4, 80)
+    p.layout_active()
+    assert p.tabs[0].lines.len() == 0
+    assert p.tabs[0].max_offset() == 0
+    assert status_plain(p) ==
+        " empty.md  (empty)  ·  j/k scroll · / search · o open · q quit"
+    let frame: str = p.frame().to_str() ?? ""
+    assert frame.starts_with("\x1b[H\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[7m")
+    assert frame.contains(" empty.md  (empty)")
+    assert p.handle_key(kchar("j")) is PagerAction.None
+    assert p.tabs[0].offset == 0
+    assert p.handle_key(knamed(.End)) is PagerAction.None
+    assert p.tabs[0].offset == 0
+    assert status_plain(p) ==
+        " empty.md  (empty)  ·  j/k scroll · / search · o open · q quit"
+}
+
+test "Pager reload: shorter document clamps scroll at the end" {
+    let p: Pager = pager_one(
+        "/t/doc.md",
+        "doc.md",
+        "p0\n\np1\n\np2\n\np3\n\np4\n\np5\n\np6\n\np7\n",
+        5,
+        80,
+    )
+    assert p.tabs[0].lines.len() == 15
+    assert p.tabs[0].max_offset() == 11
+    assert p.handle_key(kchar("G")) is PagerAction.None
+    assert p.tabs[0].offset == 11
+    p.tabs[0].set_document("s0\n\ns1\n")
+    assert p.tabs[0].lines.len() == 3
+    assert p.tabs[0].max_offset() == 0
+    assert p.tabs[0].offset == 0
+    let frame: str = p.frame().to_str() ?? ""
+    assert frame.contains("s0")
+    assert frame.contains("s1")
+    assert status_plain(p).contains("100%")
+}
+
+test "Pager reload: longer changed document keeps the reading position" {
+    let p: Pager = pager_one(
+        "/t/doc.md",
+        "doc.md",
+        "p0\n\np1\n\np2\n\np3\n\np4\n\np5\n\np6\n\np7\n",
+        5,
+        80,
+    )
+    for _i in 0..4 {
+        let _ = p.handle_key(kchar("j"))
+    }
+    assert p.tabs[0].offset == 4
+    let before: str = p.frame().to_str() ?? ""
+    assert before.contains("p2")
+    p.tabs[0].set_document("q0\n\nq1\n\nq2\n\nq3\n\nq4\n\nq5\n\nq6\n\nq7\n")
+    assert p.tabs[0].offset == 4
+    let after: str = p.frame().to_str() ?? ""
+    assert after.contains("q2")
+    assert !after.contains("q0")
+}
+
+test "Pager reload: session reload keeps the reading position" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-pager-reload")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(std.r#test.TempDir.path(td), "doc.md")
+        std.sys.write_text(path, "p0\n\np1\n\np2\n\np3\n\np4\n\np5\n\np6\n\np7\n")?
+        let p: Pager = pager_one(
+            path,
+            "doc.md",
+            "p0\n\np1\n\np2\n\np3\n\np4\n\np5\n\np6\n\np7\n",
+            5,
+            80,
+        )
+        for _i in 0..4 {
+            let _ = p.handle_key(kchar("j"))
+        }
+        assert p.tabs[0].offset == 4
+        std.sys.write_text(path, "q0\n\nq1\n\nq2\n\nq3\n\nq4\n\nq5\n\nq6\n\nq7\n")?
+        p.tabs[0].watch_pending = true
+        p.tabs[0].watch_deadline_ns = 1
+        let repainted: bool = reload_tab_if_due(mut p, 0, 2)
+        assert repainted
+        assert !p.tabs[0].watch_pending
+        assert p.tabs[0].source.starts_with("q0")
+        assert p.tabs[0].offset == 4
+        let frame: str = p.frame().to_str() ?? ""
+        assert frame.contains("q2")
+    }
+}
+
+test "Pager modes: Ctrl-C quits from every mode" {
+    let modes: Vec<Mode> = [.View, .SearchInput, .OpenInput, .Picker, .ConfirmQuit]
+    for mode in modes {
+        let p: Pager = pager_one("/t/a.md", "a.md", "x", 4, 40)
+        p.mode = mode
+        assert p.handle_key(knamed(.CtrlC)) is PagerAction.Quit
+    }
+}
+
+test "Pager confirm quit: y/Y quit, other keys cancel" {
+    for yes in ["y", "Y"] {
+        let p: Pager = pager_one("/t/a.md", "a.md", "x", 4, 80)
+        assert p.handle_key(kchar("x")) is PagerAction.None
+        assert p.mode is .ConfirmQuit
+        assert status_plain(p) == " Quit mdview? (y/n)"
+        assert p.handle_key(kchar(yes)) is PagerAction.Quit
+    }
+
+    let two: Pager = Pager.new()
+    two.rows = 6
+    two.cols = 80
+    two.tabs.push(tab_with("/p/a.md", "a.md", "a"))
+    two.tabs.push(tab_with("/p/b.md", "b.md", "b"))
+    two.layout_active()
+    assert two.handle_key(kchar("x")) is PagerAction.None
+    assert two.mode is .ConfirmQuit
+    assert status_plain(two) == " Quit mdview and close all 2 tabs? (y/n)"
+    assert two.handle_key(kchar("n")) is PagerAction.None
+    assert two.mode is .View
+    assert two.handle_key(kchar("x")) is PagerAction.None
+    assert two.handle_key(knamed(.Up)) is PagerAction.None
+    assert two.mode is .View
+    assert two.handle_key(kchar("x")) is PagerAction.None
+    assert two.handle_key(knamed(.Escape)) is PagerAction.None
+    assert two.mode is .View
+    assert two.handle_key(kchar("x")) is PagerAction.None
+    assert two.handle_key(knamed(.CtrlC)) is PagerAction.Quit
+}

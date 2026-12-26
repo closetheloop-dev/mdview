@@ -1,0 +1,26 @@
+namespace mdview.app
+
+test "paintSpans: does not pass terminal control sequences through from span text" {
+    let spans: Vec<Span> = [
+        Span { text: "safe\u{1b}]0;spoofed\u{7}text", style: Style {} },
+    ]
+    let painted: str = paint_spans(spans)
+    assert !painted.contains("\u{1b}]0;spoofed\u{7}")
+}
+
+test "paintSpans: does not pass terminal tabs through from span text" {
+    let spans: Vec<Span> = [
+        Span { text: "a\tb", style: Style {} },
+    ]
+    let painted: str = paint_spans(spans)
+    assert !painted.contains("\t")
+}
+
+test "paintSpans: does not pass C1 terminal controls through from span text" {
+    let spans: Vec<Span> = [
+        Span { text: "safe\u{9b}2Jmiddle\u{85}text", style: Style {} },
+    ]
+    let painted: str = paint_spans(spans)
+    assert !painted.contains("\u{9b}")
+    assert !painted.contains("\u{85}")
+}

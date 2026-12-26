@@ -1,0 +1,16 @@
+// The writing itself is checked with real pipes in the Dockerfile.
+namespace mdview.app
+
+test "failed_write reports a closed reader as Closed" {
+    assert failed_write(std.os.EPIPE)? is WriteOutcome.Closed
+}
+
+test "failed_write reports other errors with the system's message" {
+    let message: str = try {
+        let _ = failed_write(std.os.ENOSPC)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    assert message == "No space left on device"
+}

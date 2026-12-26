@@ -1,0 +1,117 @@
+namespace mdview.app
+
+test "parse_args: double-dash allows a filename beginning with a dash" {
+    match parse_args(["--", "-missing.md"]) {
+        .Run { wrap_tables, paths } => {
+            assert !wrap_tables
+            assert paths.len() == 1
+            assert paths[0] == "-missing.md"
+            assert !cannot_open_message(paths[0], "").contains("Usage: mdview <file.md>")
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_args: unknown options are rejected instead of silently ignored" {
+    match parse_args(["--unknown", "file.md"]) {
+        .UnknownOption { option } => {
+            assert option == "--unknown"
+            let message = unknown_option_message(option)
+            assert message.starts_with("mdview: unknown option --unknown\n\n")
+            assert message.contains("Usage: mdview <file.md>")
+        },
+        _ => assert false,
+    }
+    match parse_args(["-x", "file.md"]) {
+        .UnknownOption { option } => assert option == "-x",
+        _ => assert false,
+    }
+}
+
+test "piped output accepts only one file" {
+    assert plan_run(["a.md", "b.md"], false, false) is RunPlan.MultipleFilesPiped
+    assert multiple_files_message() == "mdview: multiple files need an interactive terminal"
+}
+
+test "parse_args: no arguments is an empty run" {
+    match parse_args([]) {
+        .Run { wrap_tables, paths } => {
+            assert !wrap_tables
+            assert paths.len() == 0
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_args: -w and --wrap-tables enable wrapping anywhere before --" {
+    match parse_args(["-w", "a.md"]) {
+        .Run { wrap_tables, paths } => {
+            assert wrap_tables
+            assert paths.len() == 1 && paths[0] == "a.md"
+        },
+        _ => assert false,
+    }
+    match parse_args(["a.md", "--wrap-tables", "b.md"]) {
+        .Run { wrap_tables, paths } => {
+            assert wrap_tables
+            assert paths.len() == 2 && paths[0] == "a.md" && paths[1] == "b.md"
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_args: help and version stop at the first such option" {
+    assert parse_args(["-h"]) is ArgAction.Help
+    assert parse_args(["--help", "--unknown"]) is ArgAction.Help
+    assert parse_args(["-v"]) is ArgAction.Version
+    assert parse_args(["--wrap-tables", "--version", "--unknown"]) is ArgAction.Version
+}
+
+test "parse_args: -- ends option parsing for dash, help and wrap arguments" {
+    match parse_args(["--", "-w", "--help", "--", "-"]) {
+        .Run { wrap_tables, paths } => {
+            assert !wrap_tables
+            assert paths.len() == 4
+            assert paths[0] == "-w"
+            assert paths[1] == "--help"
+            assert paths[2] == "--"
+            assert paths[3] == "-"
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_args: a lone dash is a positional path" {
+    match parse_args(["-"]) {
+        .Run { wrap_tables, paths } => {
+            assert !wrap_tables
+            assert paths.len() == 1 && paths[0] == "-"
+        },
+        _ => assert false,
+    }
+}
+
+test "plan_run: interactive only when both streams are terminals, piped allows one file" {
+    assert plan_run(["a.md"], true, true) is RunPlan.Interactive
+    assert plan_run(["a.md", "b.md"], true, true) is RunPlan.Interactive
+    assert plan_run(["a.md"], true, false) is RunPlan.Load { path: "a.md" }
+    assert plan_run(["a.md"], false, true) is RunPlan.Load { path: "a.md" }
+    assert plan_run(["a.md"], false, false) is RunPlan.Load { path: "a.md" }
+    assert plan_run(["a.md", "b.md"], true, false) is RunPlan.MultipleFilesPiped
+    assert plan_run(["a.md", "b.md"], false, true) is RunPlan.MultipleFilesPiped
+}
+
+test "CLI text: usage, version and messages match mdview" {
+    assert VERSION == "v0.3.0"
+    assert version_output() == "mdview v0.3.0\n"
+    let usage = usage_output()
+    assert usage.starts_with("Usage: mdview <file.md>...\n\n")
+    assert usage.contains("  -w, --wrap-tables  Start with table cells wrapped instead of truncated\n")
+    assert usage.contains("  -h, --help         Show this help\n")
+    assert usage.contains("  -v, --version      Show version\n")
+    assert usage.ends_with("· x quit (asks) · Ctrl-C quit\n")
+    assert unknown_option_message("--definitely-unknown") == "mdview: unknown option --definitely-unknown\n\n${USAGE}"
+    assert multiple_files_message() == "mdview: multiple files need an interactive terminal"
+    assert cannot_open_message("a.md", "ENOENT: no such file or directory, open 'a.md'") ==
+        "mdview: cannot open a.md: ENOENT: no such file or directory, open 'a.md'"
+}

@@ -1,0 +1,205 @@
+namespace mdview.app
+
+priv fn test_plains(source: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in render_blocks(source, width) {
+        out.push(line.plain.clone())
+    }
+    out
+}
+
+priv fn test_expect_lines(actual: Vec<str>, expected: Vec<str>) {
+    assert actual.len() == expected.len()
+    for i in 0..expected.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn test_kitchen_sink() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("app/render/fixtures/kitchen-sink.md")?
+}
+
+priv fn test_check_width(source: str, width: u64, wrap_tables: bool) {
+    for line in render_blocks(source, width, RenderOptions { wrap_tables }) {
+        assert display_width(line.plain) <= width
+    }
+}
+
+test "renderBlocks invariants (kitchen sink): no line exceeds width 80" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let fixture: str = test_kitchen_sink()?
+        test_check_width(fixture, 80, false)
+    }
+}
+
+test "renderBlocks invariants (kitchen sink): no line exceeds width 40" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let fixture: str = test_kitchen_sink()?
+        test_check_width(fixture, 40, false)
+    }
+}
+
+test "renderBlocks invariants (kitchen sink): no line exceeds width 20" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let fixture: str = test_kitchen_sink()?
+        test_check_width(fixture, 20, false)
+    }
+}
+
+test "renderBlocks invariants (kitchen sink): no line exceeds width 80 with wrapped tables" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let fixture: str = test_kitchen_sink()?
+        test_check_width(fixture, 80, true)
+    }
+}
+
+test "renderBlocks invariants (kitchen sink): no line exceeds width 40 with wrapped tables" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let fixture: str = test_kitchen_sink()?
+        test_check_width(fixture, 40, true)
+    }
+}
+
+test "renderBlocks invariants (kitchen sink): no line exceeds width 20 with wrapped tables" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let fixture: str = test_kitchen_sink()?
+        test_check_width(fixture, 20, true)
+    }
+}
+
+test "renderBlocks invariants (kitchen sink): plain equals span concatenation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let fixture: str = test_kitchen_sink()?
+        for line in render_blocks(fixture, 80) {
+            let joined: str = ""
+            for span in line.spans {
+                joined.push(span.text)
+            }
+            assert line.plain == joined
+        }
+    }
+}
+
+test "blocks: heading is styled and separated by blank lines" {
+    let lines: Vec<Line> = render_blocks("para\n\n# Title\n\npara2", 80)
+    let idx: u64 = 0
+    let found: bool = false
+    for i in 0..lines.len() {
+        if lines[i].plain == "Title" {
+            idx = i
+            found = true
+            break
+        }
+    }
+    assert found
+    assert idx > 0
+    assert lines[idx].spans[0].style.bold
+    assert lines[idx - 1].plain == ""
+    assert lines[idx + 1].plain == ""
+}
+
+test "blocks: h3 gets a ### prefix" {
+    let lines: Vec<str> = test_plains("### Sub", 80)
+    assert lines[0] == "### Sub"
+}
+
+test "blocks: nested list indentation" {
+    let lines: Vec<str> = test_plains("- one\n  - two\n    - three", 80)
+    test_expect_lines(lines, ["• one", "  • two", "    • three"])
+}
+
+test "blocks: ordered list numbering respects start" {
+    let lines: Vec<str> = test_plains("3. a\n4. b", 80)
+    test_expect_lines(lines, ["3. a", "4. b"])
+}
+
+test "blocks: task list checkboxes" {
+    let lines: Vec<str> = test_plains("- [x] done\n- [ ] todo", 80)
+    test_expect_lines(lines, ["• [x] done", "• [ ] todo"])
+}
+
+test "blocks: list item wrapping indents continuation lines" {
+    let words: str = std.text.repeat("word ", 10).trim()
+    let source: str = "- ${words}"
+    let lines: Vec<str> = test_plains(source, 30)
+    assert lines.len() > 1
+    assert lines[0].starts_with("• ")
+    for i in 1..lines.len() {
+        assert lines[i].starts_with("  ")
+    }
+}
+
+test "blocks: blockquote bar on every line including wraps" {
+    let words: str = std.text.repeat("word ", 15).trim()
+    let source: str = "> ${words}"
+    let lines: Vec<str> = test_plains(source, 30)
+    assert lines.len() > 1
+    for line in lines {
+        assert line.starts_with("│ ")
+    }
+}
+
+test "blocks: code block preserved verbatim and indented" {
+    let lines: Vec<str> = test_plains("```\nconst x = 1;\n  indented\n```", 80)
+    test_expect_lines(lines, ["  const x = 1;", "    indented"])
+}
+
+test "blocks: long code lines truncated, not wrapped" {
+    let code: str = std.text.repeat("x", 100)
+    let source: str = "```\n${code}\n```"
+    let lines: Vec<str> = test_plains(source, 40)
+    assert lines.len() == 1
+    assert lines[0].ends_with("…")
+    assert display_width(lines[0]) <= 40
+}
+
+test "blocks: hr spans the width" {
+    let lines: Vec<str> = test_plains("---", 30)
+    assert lines[0] == std.text.repeat("─", 30)
+}
+
+test "blocks: hard break splits a paragraph line" {
+    let lines: Vec<str> = test_plains("line A  \nline B", 80)
+    test_expect_lines(lines, ["line A", "line B"])
+}
+
+test "blocks: soft break becomes a space" {
+    let lines: Vec<str> = test_plains("line A\nline B", 80)
+    test_expect_lines(lines, ["line A line B"])
+}
+
+test "blocks: link shows url next to text" {
+    let lines: Vec<str> = test_plains("[text](https://x.dev)", 80)
+    assert lines[0] == "text (https://x.dev)"
+}
+
+test "blocks: autolink does not repeat url" {
+    let lines: Vec<str> = test_plains("<https://x.dev>", 80)
+    assert lines[0] == "https://x.dev"
+}
+
+test "blocks: empty document renders no lines" {
+    let lines: Vec<Line> = render_blocks("", 80)
+    assert lines.len() == 0
+}
+
+test "blocks: structural prefixes do not exceed very narrow render widths" {
+    for source in ["> x", "- x", "```\nx\n```"] {
+        for line in render_blocks(source, 1) {
+            assert display_width(line.plain) <= 1
+        }
+    }
+}
+
+test "renderDocument block starts: each top-level block's first line is indexed, skipping blank separators" {
+    let source: str = "# Title\n\npara one\nstill one\n\n- a\n- b\n\n| h |\n|---|\n| x |"
+    let doc: RenderedDocument = render_document(source, 80)
+    assert doc.block_starts.len() == 4
+    assert doc.block_starts[0] == 0
+    assert doc.block_starts[1] == 2
+    assert doc.block_starts[2] == 4
+    assert doc.block_starts[3] == 7
+    assert doc.lines[doc.block_starts[1]].plain == "para one still one"
+    assert doc.lines[doc.block_starts[2]].plain == "• a"
+    assert doc.lines[doc.block_starts[3]].plain.starts_with("┌")
+}

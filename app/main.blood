@@ -1,0 +1,163 @@
+namespace mdview.app
+
+priv fn write_error(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+}
+
+priv fn write_stdout_text(text: str) -> bool needs { std.sys.Stdio, mdview.term.TerminalHost } {
+    let outcome: WriteOutcome = try {
+        write_stdout_complete(text)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            write_error("mdview: cannot write output: ${kind.message()}")
+            return false
+        },
+    }
+    let _ = outcome
+    true
+}
+
+/// Parse an unsigned integer in `radix` from `text[start..]`, clamped to
+/// MAX_RENDER_WIDTH. Returns None if there are no digits or any digit is invalid.
+priv fn parse_radix_width(text: str, start: u64, radix: u64) -> Option<u64> {
+    if start >= text.len() {
+        return .None
+    }
+    let value: u64 = 0
+    let at: u64 = start
+    while at < text.len() {
+        let b: u8 = text.byte(at)
+        let digit: i32 = if b >= '0' && b <= '9' {
+            (b - '0').to_i32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_i32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_i32()
+        } else {
+            -1
+        }
+        if digit < 0 || digit.to_u64() >= radix {
+            return .None
+        }
+        if value < MAX_RENDER_WIDTH {
+            value = value * radix + digit.to_u64()
+            if value > MAX_RENDER_WIDTH {
+                value = MAX_RENDER_WIDTH
+            }
+        }
+        at += 1
+    }
+    .Some(value)
+}
+
+/// Width from COLUMNS. Empty, invalid, zero and NaN values fall back to 80;
+/// values below 1 clamp to 1 and very large values clamp to MAX_RENDER_WIDTH.
+/// Fractional widths truncate.
+priv fn output_width() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("COLUMNS") is .Some(raw) {
+        let text: str = raw.trim()
+        if text.len() == 0 {
+            return 80
+        }
+        if text.len() >= 2 && text.byte(0) == '0' {
+            let prefix: u8 = text.byte(1)
+            let radix: u64 = if prefix == 'x' || prefix == 'X' {
+                16
+            } else if prefix == 'b' || prefix == 'B' {
+                2
+            } else if prefix == 'o' || prefix == 'O' {
+                8
+            } else {
+                0
+            }
+            if radix > 0 {
+                return match parse_radix_width(text, 2, radix) {
+                    .Some(width) => width,
+                    .None => 80,
+                }
+            }
+        }
+        let value: f64 = try {
+            std.num.parse_f64(text)?
+        } catch {
+            std.Malformed { .. } => return 80,
+        }
+        if value != value || value == 0.0 {
+            return 80
+        }
+        if value < 1.0 {
+            return 1
+        }
+        if value >= MAX_RENDER_WIDTH.to_f64() {
+            return MAX_RENDER_WIDTH
+        }
+        return value.to_u64()
+    }
+    80
+}
+
+priv fn render_plain(source: str, wrap_tables: bool) -> Vec<Line>
+    needs { std.sys.Env } {
+    let width: u64 = output_width()
+    render_blocks(source, width, RenderOptions { wrap_tables })
+}
+
+priv fn plain_output(lines: [Line]) -> str {
+    let total: u64 = 1
+    for line in lines {
+        total += line.plain.len() + 1
+    }
+    let out: str = std.text.with_capacity(total)
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(lines[i].plain)
+    }
+    out.push("\n")
+    out
+}
+
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, mdview.term.TerminalHost } {
+    mdview.term.ignore_sigpipe()
+    let args: Vec<str> = std.os.args()
+    match parse_args(args) {
+        .Help => {
+            if write_stdout_text(usage_output()) { 0 } else { 1 }
+        },
+        .Version => {
+            if write_stdout_text(version_output()) { 0 } else { 1 }
+        },
+        .UnknownOption { option } => {
+            write_error(unknown_option_message(option))
+            2
+        },
+        .Run { wrap_tables, paths } => {
+            if paths.len() == 0 {
+                write_error(USAGE)
+                return 2
+            }
+            let stdin_terminal: bool = mdview.term.stdin_is_terminal()
+            let stdout_terminal: bool = mdview.term.stdout_is_terminal()
+            match plan_run(paths, stdin_terminal, stdout_terminal) {
+                .Interactive => run_interactive(paths.view_of(), wrap_tables),
+                .MultipleFilesPiped => {
+                    write_error(multiple_files_message())
+                    2
+                },
+                .Load { path } => {
+                    match load_file(path) {
+                        .Ok { source } => {
+                            let lines: Vec<Line> = render_plain(source, wrap_tables)
+                            if write_stdout_text(plain_output(lines.view_of())) { 0 } else { 1 }
+                        },
+                        .Err { error } => {
+                            write_error(cannot_open_message(path, error))
+                            1
+                        },
+                    }
+                },
+            }
+        },
+    }
+}

@@ -1,0 +1,685 @@
+namespace mdview.term
+
+priv const SIGPIPE: i32 = 13
+priv const SIGINT: i32 = 2
+priv const SIGTERM: i32 = 15
+priv const SIGWINCH: i32 = 28
+priv const SIG_BLOCK: i32 = 0
+priv const SIG_IGN: u64 = 1
+priv const SFD_NONBLOCK: i32 = 0x800
+priv const SFD_CLOEXEC: i32 = 0x80000
+priv const IN_NONBLOCK: i32 = 0x800
+priv const IN_CLOEXEC: i32 = 0x80000
+priv const IN_MODIFY: u32 = 0x2
+priv const IN_ATTRIB: u32 = 0x4
+priv const IN_CLOSE_WRITE: u32 = 0x8
+priv const IN_MOVED_FROM: u32 = 0x40
+priv const IN_MOVED_TO: u32 = 0x80
+priv const IN_CREATE: u32 = 0x100
+priv const IN_DELETE: u32 = 0x200
+priv const IN_DELETE_SELF: u32 = 0x400
+priv const IN_MOVE_SELF: u32 = 0x800
+priv const IN_Q_OVERFLOW: u32 = 0x4000
+priv const IN_UNMOUNT: u32 = 0x2000
+priv const IN_IGNORED: u32 = 0x8000
+priv const WATCH_MASK: u32 = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM
+    | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
+priv const RENAME_MASK: u32 = IN_MOVED_FROM | IN_MOVED_TO
+/// The watched folder is gone from its path; the watch won't see a new one.
+priv const LOST_MASK: u32 = IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT | IN_IGNORED
+priv const POLLIN: i16 = 1
+priv const POLLOUT: i16 = 4
+priv const POLLERR: i16 = 8
+priv const POLLHUP: i16 = 16
+priv const POLLNVAL: i16 = 32
+priv const TCGETS: u64 = 0x5401
+priv const TCSETS: u64 = 0x5402
+priv const OPOST: u32 = 1
+
+priv const ENTER_ALT: [u8] = b"\x1b[?1049h\x1b[?25l"
+priv const MOUSE_ON: [u8] = b"\x1b[?1000h\x1b[?1006h"
+priv const MOUSE_OFF: [u8] = b"\x1b[?1006l\x1b[?1000l"
+priv const LEAVE_ALT: [u8] = b"\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l"
+
+/// Linux sigset_t (glibc: 128 bytes).
+@repr(C)
+pub struct SigSet {
+    priv words: [u64; 16]
+}
+
+/// struct pollfd.
+@derive(Copy)
+@repr(C)
+pub struct PollFd {
+    pub fd: i32
+    pub events: i16
+    pub revents: i16
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PollFds {
+    priv items: [PollFd; 3]
+}
+
+/// Raw libc operations that `std.os` does not expose. This is the only FFI surface.
+pub extern service RawSys {
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn signal(sig: i32, handler: u64) -> u64 = "signal";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn poll(mut fds: PollFds, nfds: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn sigprocmask(how: i32, set: SigSet, mut old: SigSet) -> i32 fails { std.os.Errno } = "sigprocmask";
+    fn signalfd(fd: i32, mask: SigSet, flags: i32) -> i32 fails { std.os.Errno } = "signalfd";
+    fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1";
+    fn inotify_add_watch(fd: i32, path: std.ffi.CStr, mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch";
+    fn inotify_rm_watch(fd: i32, wd: i32) -> i32 fails { std.os.Errno } = "inotify_rm_watch";
+}
+
+/// Terminal operations used by the pager. Tests and other hosts can provide a
+/// replacement layer for this service.
+pub service mdview.term.TerminalHost {
+    fn stdin_is_terminal() -> bool;
+    fn stdout_is_terminal() -> bool;
+    fn ignore_sigpipe();
+    fn enter(mut t: Terminal) -> bool;
+    fn leave(mut t: Terminal);
+    fn set_mouse(mut t: Terminal, on: bool);
+    fn size(mut t: Terminal) -> TermSize;
+    fn write(mut t: Terminal, bytes: [u8]) -> bool;
+    fn write_stdout(bytes: [u8]) fails { std.os.Errno };
+    fn wait(mut t: Terminal, timeout_ns: i64) -> WaitEvents;
+    fn read_input(mut t: Terminal, mut buf: [u8]) -> InputRead;
+    fn watch(mut t: Terminal, dir: str, name: str) -> Option<u64>;
+    fn unwatch(mut t: Terminal, id: u64);
+}
+
+@derive(Copy)
+pub struct TermSize {
+    pub rows: u64
+    pub cols: u64
+}
+
+pub struct WaitEvents {
+    pub input: bool
+    pub resize: bool
+    /// Fatal signal number (SIGINT/SIGTERM), or 0.
+    pub signal: i32
+    /// Watch ids whose target changed.
+    pub changed: Vec<u64>
+    /// Watch ids that will report nothing more, because the folder was
+    /// removed or replaced (the caller should poll).
+    pub lost: Vec<u64>
+    pub failed: bool
+}
+
+@derive(Copy)
+pub struct InputRead {
+    pub count: u64
+    pub eof: bool
+    pub failed: bool
+}
+
+struct WatchEntry {
+    id: u64
+    wd: i32
+    name: str
+}
+
+pub struct Terminal {
+    active: bool
+    rows: u16
+    cols: u16
+    mouse_on: bool
+    sig_fd: i32
+    watch_fd: i32
+    watch_failed: bool
+    next_watch_id: u64
+    watches: Vec<WatchEntry>
+}
+
+/// Whether standard input is a terminal.
+pub fn stdin_is_terminal() -> bool needs { TerminalHost } {
+    TerminalHost.stdin_is_terminal()
+}
+
+/// Whether standard output is a terminal.
+pub fn stdout_is_terminal() -> bool needs { TerminalHost } {
+    TerminalHost.stdout_is_terminal()
+}
+
+/// Ignore `SIGPIPE` so a closed reader becomes a broken-pipe write failure instead of a signal.
+pub fn ignore_sigpipe() needs { TerminalHost } {
+    TerminalHost.ignore_sigpipe()
+}
+
+/// Write all of `bytes` to standard output outside the TUI.
+pub fn write_stdout(bytes: [u8]) needs { TerminalHost } fails { std.os.Errno } {
+    TerminalHost.write_stdout(bytes)?
+}
+
+pub fn Terminal.new() -> Terminal {
+    Terminal {
+        active: false,
+        rows: 24,
+        cols: 80,
+        mouse_on: false,
+        sig_fd: -1,
+        watch_fd: -1,
+        watch_failed: false,
+        next_watch_id: 1,
+        watches: [],
+    }
+}
+
+/// Enter the TUI: raw mode and alternate screen. Returns false if the terminal
+/// cannot be set up.
+pub fn Terminal.enter(mut t: Terminal) -> bool needs { TerminalHost } {
+    TerminalHost.enter(mut t)
+}
+
+/// Restore the terminal. Safe to call multiple times.
+pub fn Terminal.leave(mut t: Terminal) needs { TerminalHost } {
+    TerminalHost.leave(mut t)
+}
+
+/// Turn terminal mouse reporting on or off.
+pub fn Terminal.set_mouse(mut t: Terminal, on: bool) needs { TerminalHost } {
+    TerminalHost.set_mouse(mut t, on)
+}
+
+/// Current terminal size in cells (24x80 fallback).
+pub fn Terminal.size(mut t: Terminal) -> TermSize needs { TerminalHost } {
+    TerminalHost.size(mut t)
+}
+
+/// Write a complete frame in one output pass.
+pub fn Terminal.write(mut t: Terminal, bytes: [u8]) -> bool needs { TerminalHost } {
+    TerminalHost.write(mut t, bytes)
+}
+
+/// Wait for input, resize, file changes, or a timeout. `timeout_ns < 0`
+/// waits forever.
+pub fn Terminal.wait(mut t: Terminal, timeout_ns: i64) -> WaitEvents needs { TerminalHost } {
+    TerminalHost.wait(mut t, timeout_ns)
+}
+
+/// Read available raw input bytes.
+pub fn Terminal.read_input(mut t: Terminal, mut buf: [u8]) -> InputRead needs { TerminalHost } {
+    TerminalHost.read_input(mut t, mut buf)
+}
+
+/// Register a watch on `name` inside directory `dir`. Returns a watch id, or
+/// None when inotify is unavailable (the caller should poll).
+pub fn Terminal.watch(mut t: Terminal, dir: str, name: str) -> Option<u64> needs { TerminalHost } {
+    TerminalHost.watch(mut t, dir, name)
+}
+
+/// Stop a watch by id.
+pub fn Terminal.unwatch(mut t: Terminal, id: u64) needs { TerminalHost } {
+    TerminalHost.unwatch(mut t, id)
+}
+
+// ---------------------------------------------------------------------------
+// Live layer over std.os.Libc, std.rt.term_exit and inotify.
+
+/// Wait until standard output takes more bytes or fails.
+priv fn wait_writable() needs { mdview.term.RawSys } {
+    let none: PollFd = PollFd { fd: -1, events: 0, revents: 0 }
+    let fds: PollFds = PollFds {
+        items: [PollFd { fd: 1, events: POLLOUT, revents: 0 }, none, none],
+    }
+    let _ = try { mdview.term.RawSys.poll(mut fds, 1, -1)? } catch { std.os.Errno { .. } => 0 }
+}
+
+/// Standard output can be non-blocking: another program that shares the
+/// terminal or pipe may have left it that way.
+priv fn write_fully(bytes: [u8]) needs { std.os.Libc, mdview.term.RawSys } fails { std.os.Errno } {
+    let off: u64 = 0
+    while off < bytes.len {
+        let tail: [u8] = bytes[off..bytes.len]
+        let got: i64 = try {
+            std.os.Libc.write(1, tail)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                if code == std.os.EAGAIN {
+                    wait_writable()
+                    continue
+                }
+                fail std.os.Errno { code }
+            },
+        }
+        if got <= 0 {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        off += got.to_u64()
+    }
+}
+
+priv fn write_all(bytes: [u8]) -> bool needs { std.os.Libc, mdview.term.RawSys } {
+    try {
+        write_fully(bytes)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn build_signal_set() -> SigSet {
+    let set: SigSet = SigSet { words: [0; 16] }
+    let mask: u64 = (1 << (SIGINT - 1).to_u64())
+        | (1 << (SIGTERM - 1).to_u64())
+        | (1 << (SIGWINCH - 1).to_u64())
+    set.words[0] = mask
+    set
+}
+
+priv fn setup_signals(mut t: Terminal) needs { mdview.term.RawSys } {
+    let set: SigSet = build_signal_set()
+    let old: SigSet = SigSet { words: [0; 16] }
+    let ok: bool = try {
+        let _ = mdview.term.RawSys.sigprocmask(SIG_BLOCK, set, mut old)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok {
+        return
+    }
+    let fd: i32 = try {
+        mdview.term.RawSys.signalfd(-1, set, SFD_NONBLOCK | SFD_CLOEXEC)?
+    } catch {
+        std.os.Errno { .. } => -1,
+    }
+    t.sig_fd = fd
+}
+
+priv fn close_fd(fd: i32) needs { mdview.term.RawSys } {
+    if fd >= 0 {
+        let _ = try { mdview.term.RawSys.close(fd)? } catch { std.os.Errno { .. } => 0 }
+    }
+}
+
+// Raw mode clears OPOST; restore it so the pty performs normal output
+// line-ending translation on frames.
+priv fn restore_output_postprocessing() -> bool needs { std.os.Libc } {
+    if std.os.target_os() != 0 {
+        return false
+    }
+    let val: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    let got: bool = try {
+        let _ = std.os.Libc.ioctl(0, TCGETS, mut val)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !got {
+        return false
+    }
+    let oflag: u32 = std.os.SockValue.load_u32_le(val, 4)
+    std.os.SockValue.put_u32_le(mut val, 4, oflag | OPOST)
+    let ok: bool = try {
+        let _ = std.os.Libc.ioctl(0, TCSETS, mut val)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    ok
+}
+
+priv fn find_watch(entries: [WatchEntry], id: u64) -> u64 {
+    for i in 0..entries.len() {
+        if entries[i].id == id {
+            return i
+        }
+    }
+    entries.len()
+}
+
+priv fn add_id(mut out: Vec<u64>, id: u64) {
+    if !out.contains(id) {
+        out.push(id)
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn name_matches(entry_name: str, raw: [u8]) -> bool {
+    let n: u64 = raw.len
+    while n > 0 && raw[n - 1] == 0 {
+        n -= 1
+    }
+    let name_bytes: [u8] = entry_name
+    if name_bytes.len != n {
+        return false
+    }
+    bytes_eq(name_bytes, raw[0..n])
+}
+
+priv fn drain_signals(mut t: Terminal, mut events: WaitEvents) needs { std.os.Libc } {
+    if t.sig_fd < 0 {
+        return
+    }
+    let info: [u8; 128] = [0; 128]
+    loop {
+        let got: i64 = try {
+            std.os.Libc.read(t.sig_fd, mut info)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                break
+            },
+        }
+        if got <= 0 {
+            break
+        }
+        let signo: i32 = std.bytes.load_i32_le(info, 0)
+        if signo == SIGWINCH {
+            events.resize = true
+        } else if signo == SIGINT || signo == SIGTERM {
+            if events.signal == 0 {
+                events.signal = signo
+            }
+        }
+    }
+}
+
+/// After the process was stopped and continued (`kill -TSTP`, `fg`), the
+/// runtime restores raw mode and the alternate screen; the mouse and the
+/// output setting are ours. Returns whether that happened: the caller has to
+/// paint again.
+priv fn resume_after_stop(t: Terminal) -> bool needs { std.os.Libc, mdview.term.RawSys } {
+    if !t.active || std.os.term_exit_take_resumed() == 0 {
+        return false
+    }
+    let _ = restore_output_postprocessing()
+    if t.mouse_on {
+        let _ = write_all(MOUSE_ON)
+    }
+    true
+}
+
+priv fn resized_event() -> WaitEvents {
+    WaitEvents { input: false, resize: true, signal: 0, changed: [], lost: [], failed: false }
+}
+
+priv fn drain_watch_events(mut t: Terminal, mut events: WaitEvents) needs { std.os.Libc } {
+    if t.watch_fd < 0 || t.watches.len() == 0 {
+        return
+    }
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        let got: i64 = try {
+            std.os.Libc.read(t.watch_fd, mut buf)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                break
+            },
+        }
+        if got <= 0 {
+            break
+        }
+        let total: u64 = got.to_u64()
+        let off: u64 = 0
+        while off + 16 <= total {
+            let wd: i32 = std.bytes.load_i32_le(buf, off)
+            let mask: u32 = std.bytes.load_u32_le(buf, off + 4)
+            let len: u64 = std.bytes.load_u32_le(buf, off + 12).to_u64()
+            if off + 16 + len > total {
+                break
+            }
+            let nm: [u8] = buf[off + 16..off + 16 + len]
+            for entry in t.watches {
+                if (mask & IN_Q_OVERFLOW) != 0 {
+                    add_id(mut events.changed, entry.id)
+                } else if entry.wd == wd {
+                    if (mask & LOST_MASK) != 0 {
+                        add_id(mut events.changed, entry.id)
+                        add_id(mut events.lost, entry.id)
+                    } else if (mask & RENAME_MASK) != 0 || name_matches(entry.name, nm) {
+                        add_id(mut events.changed, entry.id)
+                    }
+                }
+            }
+            off += 16 + len
+        }
+    }
+}
+
+pub layer mdview.term.Live: mdview.term.TerminalHost needs { std.os.Libc, mdview.term.RawSys } {
+    fn stdin_is_terminal() -> bool {
+        mdview.term.RawSys.isatty(0) != 0
+    }
+    fn stdout_is_terminal() -> bool {
+        mdview.term.RawSys.isatty(1) != 0
+    }
+    fn ignore_sigpipe() {
+        let _ = mdview.term.RawSys.signal(SIGPIPE, SIG_IGN)
+    }
+    fn enter(mut t: Terminal) -> bool {
+        if t.active {
+            return true
+        }
+        setup_signals(mut t)
+        let rc: i32 = std.os.term_exit_enter_raw(0, 1)
+        if rc != 0 {
+            close_fd(t.sig_fd)
+            t.sig_fd = -1
+            return false
+        }
+        let _ = restore_output_postprocessing()
+        let step: i32 = std.os.term_exit_step_for(1, 1, ENTER_ALT, LEAVE_ALT)
+        if step != 0 {
+            let _ = std.os.term_exit_finish_for(1, 1)
+            close_fd(t.sig_fd)
+            t.sig_fd = -1
+            return false
+        }
+        t.active = true
+        t.mouse_on = false
+        true
+    }
+    fn leave(mut t: Terminal) {
+        if !t.active {
+            return
+        }
+        t.active = false
+        let _ = std.os.term_exit_finish_for(1, 1)
+        t.mouse_on = false
+        close_fd(t.sig_fd)
+        t.sig_fd = -1
+        close_fd(t.watch_fd)
+        t.watch_fd = -1
+        t.watches.clear()
+    }
+    fn set_mouse(mut t: Terminal, on: bool) {
+        if !t.active {
+            return
+        }
+        t.mouse_on = on
+        let bytes: [u8] = if on { MOUSE_ON } else { MOUSE_OFF }
+        let _ = write_all(bytes)
+    }
+    fn size(mut t: Terminal) -> TermSize {
+        let ws: std.sys.Winsize = try {
+            std.os.term_winsize(1)?
+        } catch {
+            std.os.Errno { .. } => std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 },
+        }
+        let rows: u16 = if ws.rows != 0 { ws.rows } else { 24 }
+        let cols: u16 = if ws.cols != 0 { ws.cols } else { 80 }
+        t.rows = rows
+        t.cols = cols
+        TermSize { rows: rows.to_u64(), cols: cols.to_u64() }
+    }
+    fn write(mut t: Terminal, bytes: [u8]) -> bool {
+        let _ = t
+        write_all(bytes)
+    }
+    fn write_stdout(bytes: [u8]) fails { std.os.Errno } {
+        write_fully(bytes)?
+    }
+    fn wait(mut t: Terminal, timeout_ns: i64) -> WaitEvents {
+        if resume_after_stop(t) {
+            return resized_event()
+        }
+        let fds: PollFds = PollFds {
+            items: [
+                PollFd { fd: 0, events: POLLIN, revents: 0 },
+                PollFd { fd: t.sig_fd, events: POLLIN, revents: 0 },
+                PollFd { fd: t.watch_fd, events: POLLIN, revents: 0 },
+            ],
+        }
+        let timeout_ms: i32 = if timeout_ns < 0 {
+            -1
+        } else if timeout_ns == 0 {
+            0
+        } else {
+            let ms: i64 = (timeout_ns + 999999) / 1000000
+            if ms > 2147483647 { 2147483647 } else { ms.to_i32() }
+        }
+        let ready: i32 = loop {
+            let r: i32 = try {
+                mdview.term.RawSys.poll(mut fds, 3, timeout_ms)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR {
+                        if resume_after_stop(t) {
+                            return resized_event()
+                        }
+                        continue
+                    }
+                    return WaitEvents {
+                        input: false,
+                        resize: false,
+                        signal: 0,
+                        changed: [],
+                        lost: [],
+                        failed: true,
+                    }
+                },
+            }
+            break r
+        }
+        let events: WaitEvents = WaitEvents {
+            input: false,
+            resize: false,
+            signal: 0,
+            changed: [],
+            lost: [],
+            failed: ready < 0,
+        }
+        if ready <= 0 {
+            return events
+        }
+        let in_rev: i16 = fds.items[0].revents
+        if (in_rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            events.input = true
+        }
+        let sig_rev: i16 = fds.items[1].revents
+        if (sig_rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            drain_signals(mut t, mut events)
+        }
+        let watch_rev: i16 = fds.items[2].revents
+        if (watch_rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            drain_watch_events(mut t, mut events)
+        }
+        events
+    }
+    fn read_input(mut t: Terminal, mut buf: [u8]) -> InputRead {
+        let _ = t
+        loop {
+            let got: i64 = try {
+                std.os.Libc.read(0, mut buf)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR {
+                        continue
+                    }
+                    if code == std.os.EAGAIN {
+                        return InputRead { count: 0, eof: false, failed: false }
+                    }
+                    return InputRead { count: 0, eof: false, failed: true }
+                },
+            }
+            if got == 0 {
+                return InputRead { count: 0, eof: true, failed: false }
+            }
+            if got < 0 {
+                return InputRead { count: 0, eof: false, failed: true }
+            }
+            return InputRead { count: got.to_u64(), eof: false, failed: false }
+        }
+    }
+    fn watch(mut t: Terminal, dir: str, name: str) -> Option<u64> {
+        if t.watch_failed {
+            return Option.None
+        }
+        if t.watch_fd < 0 {
+            let fd: i32 = try {
+                mdview.term.RawSys.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)?
+            } catch {
+                std.os.Errno { .. } => {
+                    t.watch_failed = true
+                    return Option.None
+                },
+            }
+            t.watch_fd = fd
+        }
+        let wd: i32 = try {
+            provide { std.mem.Arena } {
+                let cp: std.ffi.CStr = try {
+                    std.ffi.CStr.from_str(dir)?
+                } catch {
+                    std.Malformed { .. } => return Option.None,
+                }
+                mdview.term.RawSys.inotify_add_watch(t.watch_fd, cp, WATCH_MASK)?
+            }
+        } catch {
+            std.os.Errno { .. } => return Option.None,
+        }
+        let id: u64 = t.next_watch_id
+        t.next_watch_id += 1
+        t.watches.push(WatchEntry { id, wd, name: name.clone() })
+        Option.Some(id)
+    }
+    fn unwatch(mut t: Terminal, id: u64) {
+        let at: u64 = find_watch(t.watches.view_of(), id)
+        if at >= t.watches.len() {
+            return
+        }
+        let wd: i32 = t.watches[at].wd
+        try {
+            let _ = t.watches.remove(at)?
+        } catch {
+            std.NotFound { .. } => return,
+        }
+        let remaining: bool = for entry in t.watches {
+            if entry.wd == wd {
+                break true
+            }
+        } else {
+            false
+        }
+        if !remaining && t.watch_fd >= 0 {
+            let _ = try { mdview.term.RawSys.inotify_rm_watch(t.watch_fd, wd)? } catch { std.os.Errno { .. } => 0 }
+        }
+    }
+}

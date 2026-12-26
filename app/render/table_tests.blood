@@ -1,0 +1,242 @@
+namespace mdview.app
+
+priv const TEST_TABLE: str = "| Left | Center | Right |\n|:-----|:------:|------:|\n| a | bb | 12345 |\n| longer cell | c | 1 |"
+
+priv const TEST_LONG: str = "the quick brown fox jumps over the lazy dog again and again"
+priv const TEST_WIDE: str = "| Name | Description |\n|---|---|\n| a | the quick brown fox jumps over the lazy dog again and again |\n| b | short |"
+
+priv fn table_test_plains(source: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in render_blocks(source, width) {
+        out.push(line.plain.clone())
+    }
+    out
+}
+
+priv fn table_test_wrapped(source: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in render_blocks(source, width, RenderOptions { wrap_tables: true }) {
+        out.push(line.plain.clone())
+    }
+    out
+}
+
+priv fn table_test_cell_text(lines: [str], col: u64) -> str {
+    let out: str = ""
+    let parts: Vec<str> = []
+    for line in lines {
+        if !line.starts_with("│") {
+            continue
+        }
+        let fields: Vec<str> = line.split("│")
+        if col + 1 < fields.len() {
+            let text: str = fields[col + 1].trim()
+            if text.len() > 0 {
+                parts.push(text.clone())
+            }
+        }
+    }
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn table_test_join(lines: [str]) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(lines[i])
+    }
+    out
+}
+
+priv fn table_test_all_same_width(lines: [str]) -> bool {
+    if lines.len() == 0 {
+        return true
+    }
+    let w: u64 = display_width(lines[0])
+    for i in 1..lines.len() {
+        if display_width(lines[i]) != w {
+            return false
+        }
+    }
+    true
+}
+
+priv fn table_test_all_spaces(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) != 32 {
+            return false
+        }
+    }
+    true
+}
+
+test "renderTable: box drawing structure" {
+    let lines: Vec<str> = table_test_plains(TEST_TABLE, 80)
+    assert lines[0].starts_with("┌")
+    assert lines[0].ends_with("┐")
+    assert lines[2].starts_with("├")
+    assert lines[5].starts_with("└")
+    assert table_test_all_same_width(lines)
+}
+
+test "renderTable: alignment padding" {
+    let lines: Vec<str> = table_test_plains(TEST_TABLE, 80)
+    let row: str = lines[3]
+    let fields: Vec<str> = row.split("│")
+    let cells: Vec<str> = fields.slice(1, fields.len() - 1)
+    assert cells.len() == 3
+    // left aligned: " a" then spaces
+    assert cells[0].starts_with(" a")
+    assert cells[0].len() > 2
+    assert table_test_all_spaces(cells[0][2..cells[0].len()])
+    // centered: spaces, "bb", spaces
+    let center: str = cells[1]
+    let bb: u64 = 0
+    for i in 0..center.len() {
+        if center.byte(i) == 'b' {
+            bb = i
+            break
+        }
+    }
+    assert bb > 0
+    assert center[bb..bb + 2] == "bb"
+    assert center.len() > bb + 2
+    assert table_test_all_spaces(center[0..bb])
+    assert table_test_all_spaces(center[bb + 2..center.len()])
+    // right aligned: spaces then "12345" then one space
+    assert cells[2].ends_with(" 12345 ")
+    assert table_test_all_spaces(cells[2][0..cells[2].len() - 7])
+}
+
+test "renderTable: header is bold" {
+    let lines: Vec<Line> = render_blocks(TEST_TABLE, 80)
+    let header: Vec<Span> = lines[1].spans
+    let count: u64 = 0
+    for span in header {
+        if span.text.trim().len() > 0 && span.text != "│" {
+            assert span.style.bold
+            count += 1
+        }
+    }
+    assert count > 0
+}
+
+test "renderTable: wide table is shrunk to terminal width with ellipsis" {
+    let wide: str = "| ${std.text.repeat("a", 60)} | ${std.text.repeat("b", 60)} |\n|---|---|\n| x | y |"
+    let lines: Vec<str> = table_test_plains(wide, 40)
+    for line in lines {
+        assert display_width(line) <= 40
+    }
+    assert lines[1].contains("…")
+}
+
+test "renderTable: cjk cells measured by display width" {
+    let source: str = "| h |\n|---|\n| 日本語 |"
+    let lines: Vec<str> = table_test_plains(source, 80)
+    assert table_test_all_same_width(lines)
+}
+
+test "renderTable: table does not exceed a very narrow render width" {
+    let lines: Vec<str> = table_test_plains("| h |\n|---|\n| x |", 1)
+    for line in lines {
+        assert display_width(line) <= 1
+    }
+}
+
+test "renderTable wrap mode: long cells wrap instead of truncating, within width" {
+    let lines: Vec<str> = table_test_wrapped(TEST_WIDE, 30)
+    for line in lines {
+        assert display_width(line) == 30
+    }
+    assert !table_test_join(lines).contains("…")
+    let end_index: u64 = lines.len()
+    for i in 0..lines.len() {
+        if i > 3 && lines[i].starts_with("├") {
+            end_index = i
+            break
+        }
+    }
+    let row_a: Vec<str> = []
+    for i in 3..end_index {
+        row_a.push(lines[i].clone())
+    }
+    assert row_a.len() > 1
+    assert table_test_cell_text(row_a, 1) == TEST_LONG
+    assert table_test_cell_text(row_a, 0) == "a"
+}
+
+test "renderTable wrap mode: rules separate body rows only in wrap mode" {
+    let wrap_lines: Vec<str> = table_test_wrapped(TEST_WIDE, 30)
+    let plain_lines: Vec<str> = table_test_plains(TEST_WIDE, 30)
+    let wrap_rules: u64 = 0
+    for line in wrap_lines {
+        if line.starts_with("├") {
+            wrap_rules += 1
+        }
+    }
+    let plain_rules: u64 = 0
+    for line in plain_lines {
+        if line.starts_with("├") {
+            plain_rules += 1
+        }
+    }
+    assert wrap_rules == 2
+    assert plain_rules == 1
+}
+
+test "renderTable wrap mode: table that fits renders like truncate mode apart from row rules" {
+    let lines: Vec<str> = table_test_wrapped(TEST_TABLE, 80)
+    let without: Vec<str> = []
+    for i in 0..lines.len() {
+        if i > 2 && lines[i].starts_with("├") {
+            continue
+        }
+        without.push(lines[i].clone())
+    }
+    let plain_lines: Vec<str> = table_test_plains(TEST_TABLE, 80)
+    assert without.len() == plain_lines.len()
+    for i in 0..plain_lines.len() {
+        assert without[i] == plain_lines[i]
+    }
+}
+
+test "renderTable wrap mode: alignment applies to continuation lines" {
+    let source: str = "| h |\n|--:|\n| aaaa bb |"
+    let lines: Vec<str> = table_test_wrapped(source, 8)
+    let body: Vec<str> = []
+    for i in 3..lines.len() - 1 {
+        body.push(lines[i].clone())
+    }
+    assert body.len() == 2
+    assert body[0] == "│ aaaa │"
+    assert body[1] == "│   bb │"
+}
+
+test "renderTable wrap mode: cjk cells wrap by display width" {
+    let cjk: str = std.text.repeat("日本語", 6)
+    let source: str = "| h |\n|---|\n| ${cjk} |"
+    let lines: Vec<str> = table_test_wrapped(source, 12)
+    for line in lines {
+        assert display_width(line) <= 12
+    }
+    let body: Vec<str> = []
+    for i in 3..lines.len() - 1 {
+        body.push(lines[i].clone())
+    }
+    let text: str = table_test_cell_text(body, 0).replace(" ", "")
+    assert text == cjk
+}
+
+test "renderTable wrap mode: tables nested in lists follow the option" {
+    let source: str = "- item\n\n  ${TEST_WIDE.replace("\n", "\n  ")}"
+    let lines: Vec<str> = table_test_wrapped(source, 30)
+    assert !table_test_join(lines).contains("…")
+}

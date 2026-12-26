@@ -1,0 +1,67 @@
+namespace mdview.app
+
+@derive(Eq)
+pub struct LinkRange {
+    /// Byte offsets into the line's plain text, like search matches.
+    pub start: u64
+    pub end: u64
+    pub href: str
+}
+
+/// The links on a rendered line: runs of spans carrying the same link style,
+/// merged. A link wrapped across lines yields one range per line.
+pub fn link_ranges(line: Line) -> Vec<LinkRange> {
+    let out: Vec<LinkRange> = []
+    let pos: u64 = 0
+    for span in line.spans {
+        let end: u64 = pos + span.text.len()
+        if span.style.link is .Some(href) {
+            if href.len() > 0 {
+                let merged: bool = out.len() > 0
+                    && out[out.len() - 1].href == href
+                    && out[out.len() - 1].end == pos
+                if merged {
+                    let last_index: u64 = out.len() - 1
+                    out[last_index].end = end
+                } else {
+                    out.push(LinkRange { start: pos, end, href: href.clone() })
+                }
+            }
+        }
+        pos = end
+    }
+    out
+}
+
+/// Byte offset of the grapheme covering display column `col` (0-based) in
+/// `text`, or `None` past the end. A click on either half of a wide character
+/// lands on that character.
+pub fn offset_at_column(text: str, col: u64) -> Option<u64> {
+    let used: u64 = 0
+    let offset: u64 = 0
+    let n: u64 = text.len()
+    while offset < n {
+        let end: u64 = std.text.next_grapheme(text, offset)
+        used += std.text.grapheme_width(text[offset..end])
+        if col < used {
+            return .Some(offset)
+        }
+        offset = end
+    }
+    .None
+}
+
+/// The link under display column `col` of `line`, if any.
+pub fn link_at_column(line: Line, col: u64) -> Option<LinkRange> {
+    let at: u64 = match offset_at_column(line.plain, col) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let ranges: Vec<LinkRange> = link_ranges(line)
+    for r in ranges {
+        if r.start <= at && at < r.end {
+            return .Some(LinkRange { start: r.start, end: r.end, href: r.href.clone() })
+        }
+    }
+    .None
+}

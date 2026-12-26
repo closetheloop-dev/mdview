@@ -1,0 +1,317 @@
+// Generates app/case_tables.blood from the pinned Unicode data files.
+// Run from mdview/:
+//   blood run scripts/generate_case_tables.blood
+//   blood run scripts/generate_case_tables.blood -- --check
+//
+// The fold table holds every C- and F-status mapping from data/CaseFolding.txt,
+// plus identity entries for fold targets whose lowercase form would move them
+// the other way (Cherokee capitals, for example). All other scalars use their
+// simple lowercase form in Blood, matching mdview's foldChar.
+namespace generate_case_tables
+
+priv const FOLD_SOURCE: str = "data/CaseFolding.txt"
+priv const SMART_SOURCE: str = "data/SmartcaseRanges.txt"
+priv const TARGET: str = "app/case_tables.blood"
+
+priv struct FoldEntry {
+    cp: u32
+    mapping: Vec<u32>
+}
+
+priv struct Generated {
+    text: str
+    fold_entries: u64
+    fold_scalars: u64
+    smart_ranges: u64
+    smart_scalars: u64
+}
+
+priv fn parse_hex_u32(text: str) -> u32 {
+    let value: u64 = std.num.parse_u64_radix(text, 16) ?? std.u64.MAX
+    assert value <= 0x10ffff
+    value.to_u32()
+}
+
+priv fn mapping_scalars(field: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let bytes: [u8] = field
+    let n: u64 = field.len()
+    let at: u64 = 0
+    while at < n {
+        while at < n && (bytes[at] == 32 || bytes[at] == 9) {
+            at += 1
+        }
+        let start: u64 = at
+        while at < n && bytes[at] != 32 && bytes[at] != 9 {
+            at += 1
+        }
+        if start < at {
+            out.push(parse_hex_u32(field[start..at]))
+        }
+    }
+    out
+}
+
+priv fn parse_smart_ranges(text: str) -> Vec<u32> {
+    let flat: Vec<u32> = []
+    let prev_hi: i64 = -1
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0 || trimmed.byte(0) == '#' { continue }
+        let parts = trimmed.split("..")
+        assert parts.len() == 2
+        let lo: u32 = parse_hex_u32(parts[0].trim())
+        let hi: u32 = parse_hex_u32(parts[1].trim())
+        assert lo <= hi
+        assert lo.to_i64() > prev_hi
+        flat.push(lo)
+        flat.push(hi)
+        prev_hi = hi.to_i64()
+    }
+    assert flat.len() > 0
+    flat
+}
+
+priv fn push_array(
+    mut out: str,
+    name: str,
+    ty: str,
+    suffix: str,
+    values: Vec<u32>,
+    per_line: u64,
+    hex: bool,
+) {
+    out.push("priv const $name: [$ty; ${values.len()}] = [\n")
+    let i: u64 = 0
+    while i < values.len() {
+        out.push("    ")
+        let end: u64 = if i + per_line < values.len() { i + per_line } else { values.len() }
+        let j: u64 = i
+        while j < end {
+            if j > i { out.push(", ") }
+            if hex {
+                out.push("0x")
+                out.push_hex_u64(values[j].to_u64(), 1)
+            } else {
+                out.push_u64(values[j].to_u64())
+            }
+            out.push(suffix)
+            j += 1
+        }
+        out.push(",\n")
+        i = end
+    }
+    out.push("]\n")
+}
+
+priv fn generate(fold_text: str, smart_text: str) -> Generated {
+    assert fold_text.starts_with("# CaseFolding-17.0.0.txt")
+    assert smart_text.starts_with("# SmartcaseRanges-17.0.0.txt")
+
+    let entries: Vec<FoldEntry> = []
+    let fold_cps: Set<u32> = Set.new()
+    let targets: Set<u32> = Set.new()
+    for line in fold_text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0 || trimmed.byte(0) == '#' { continue }
+        let fields = line.split(";")
+        assert fields.len() >= 3
+        let status: str = fields[1].trim()
+        if status != "C" && status != "F" { continue }
+        let cp: u32 = parse_hex_u32(fields[0].trim())
+        assert !fold_cps.contains(cp)
+        let _ = fold_cps.insert(cp)
+        let mapping: Vec<u32> = mapping_scalars(fields[2])
+        assert mapping.len() >= 1 && mapping.len() <= 3
+        for scalar in mapping {
+            let _ = targets.insert(scalar)
+        }
+        entries.push(FoldEntry { cp, mapping: move mapping })
+    }
+
+    for target in targets.items_view() {
+        if fold_cps.contains(target) { continue }
+        let ch: std.text.Char = std.text.Char(target)
+        if std.text.lower_char(ch) == ch { continue }
+        let mapping: Vec<u32> = [target]
+        entries.push(FoldEntry { cp: target, mapping: move mapping })
+    }
+    entries.sort_by(|a: FoldEntry, b: FoldEntry| -> std.Ordering { a.cp.cmp(b.cp) })
+
+    let keys: Vec<u32> = []
+    let offsets: Vec<u32> = []
+    let lens: Vec<u32> = []
+    let data: Vec<u32> = []
+    for entry in entries {
+        keys.push(entry.cp)
+        offsets.push(data.len().to_u32())
+        lens.push(entry.mapping.len().to_u32())
+        for scalar in entry.mapping {
+            data.push(scalar)
+        }
+    }
+
+    let smart_flat: Vec<u32> = parse_smart_ranges(smart_text)
+    let smart_ranges: u64 = smart_flat.len() / 2
+
+    let out: str = std.text.with_capacity(90_000)
+    out.push(r#"// GENERATED FILE — do not edit. Regenerate with:
+//   blood run scripts/generate_case_tables.blood
+// Check with:
+//   blood run scripts/generate_case_tables.blood -- --check
+// Sources: data/CaseFolding.txt (CaseFolding-17.0.0.txt) and
+// data/SmartcaseRanges.txt (DerivedGeneralCategory.txt, 17.0.0, Lu and Lt).
+//
+// Full case folding (C and F statuses, plus fold-target identities) followed
+// by a simple lowercase fallback, matching mdview's foldChar.
+namespace mdview.app
+
+@derive(Copy)
+pub struct FoldScalar {
+    pub len: u8
+    pub c0: u32
+    pub c1: u32
+    pub c2: u32
+}
+
+priv fn fold_mapping(off: u64, len: u64) -> FoldScalar {
+    let c0: u32 = FOLD_DATA[off]
+    let c1: u32 = if len > 1 { FOLD_DATA[off + 1] } else { 0 }
+    let c2: u32 = if len > 2 { FOLD_DATA[off + 2] } else { 0 }
+    FoldScalar { len: len.to_u8(), c0, c1, c2 }
+}
+
+/// Full case fold of one scalar: the generated mapping, otherwise its lowercase form.
+pub fn fold_scalar(c: u32) -> FoldScalar {
+    loop (lo: u64 = 0, hi: u64 = FOLD_N) {
+        if lo >= hi {
+            if c >= 'A' && c <= 'Z' {
+                break FoldScalar { len: 1, c0: c + 32, c1: 0, c2: 0 }
+            }
+            if c < 128 {
+                break FoldScalar { len: 1, c0: c, c1: 0, c2: 0 }
+            }
+            let lower: u32 = std.text.lower_char(std.text.Char(c))
+            break FoldScalar { len: 1, c0: lower, c1: 0, c2: 0 }
+        }
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let key: u32 = FOLD_CP[mid]
+        if key == c {
+            break fold_mapping(FOLD_OFF[mid].to_u64(), FOLD_LEN[mid].to_u64())
+        } else if key < c {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+}
+
+/// Number of explicit entries in the generated fold table.
+pub fn fold_entry_count() -> u64 {
+    FOLD_N
+}
+
+/// The explicit table entry at `i`: its scalar and its fold mapping.
+pub fn fold_entry(i: u64) -> (u32, FoldScalar) {
+    (FOLD_CP[i], fold_mapping(FOLD_OFF[i].to_u64(), FOLD_LEN[i].to_u64()))
+}
+
+/// Whether a scalar is an uppercase (Lu) or titlecase (Lt) letter, the smartcase trigger.
+pub fn is_upper_or_title(c: u32) -> bool {
+    loop (lo: u64 = 0, hi: u64 = SMART_N) {
+        if lo >= hi { break false }
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let a: u32 = SMART_RANGES[mid * 2]
+        let b: u32 = SMART_RANGES[mid * 2 + 1]
+        if c < a {
+            continue(lo, mid)
+        } else if c > b {
+            continue(mid + 1, hi)
+        } else {
+            break true
+        }
+    }
+}
+
+"#)
+    out.push("priv const FOLD_N: u64 = ${keys.len()}\n")
+    push_array(mut out, "FOLD_CP", "u32", "u32", keys, 12, true)
+    push_array(mut out, "FOLD_OFF", "u32", "u32", offsets, 12, true)
+    push_array(mut out, "FOLD_LEN", "u8", "u8", lens, 24, false)
+    push_array(mut out, "FOLD_DATA", "u32", "u32", data, 12, true)
+    out.push("\npriv const SMART_N: u64 = ${smart_ranges}\n")
+    push_array(mut out, "SMART_RANGES", "u32", "u32", smart_flat, 8, true)
+
+    Generated {
+        text: move out,
+        fold_entries: keys.len(),
+        fold_scalars: data.len(),
+        smart_ranges,
+        smart_scalars: smart_flat.len(),
+    }
+}
+
+priv fn read_source(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("generate_case_tables: cannot read ${path}: ${kind.message()}")
+            .None
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("generate_case_tables: ${path} is not valid UTF-8")
+            .None
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let check: bool = false
+    for arg in std.os.args() {
+        if arg == "--check" {
+            check = true
+        } else {
+            std.sys.Stdio.eprintln(
+                "usage: blood run scripts/generate_case_tables.blood [-- --check]",
+            )
+            return 2
+        }
+    }
+
+    let .Some(fold_text) = read_source(FOLD_SOURCE) else { return 1 }
+    let .Some(smart_text) = read_source(SMART_SOURCE) else { return 1 }
+    let generated: Generated = generate(fold_text, smart_text)
+
+    if check {
+        let .Some(current) = read_source(TARGET) else { return 1 }
+        if current == generated.text {
+            let summary: str = "ok: ${TARGET} matches generated output "
+            summary.push("(${generated.fold_entries} fold entries, ")
+            summary.push("${generated.fold_scalars} mapping scalars; ")
+            summary.push("${generated.smart_ranges} smartcase ranges)\n")
+            std.sys.Stdio.write_out(summary) ?? ()
+            return 0
+        }
+        let stale: str = "stale: ${TARGET} does not match generated output "
+        stale.push("(expected ${generated.text.len()} bytes, found ${current.len()})")
+        std.sys.Stdio.eprintln(stale)
+        std.sys.Stdio.eprintln("run: blood run scripts/generate_case_tables.blood")
+        return 1
+    }
+
+    try {
+        std.sys.write_text(TARGET, generated.text)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("generate_case_tables: cannot write ${TARGET}: ${kind.message()}")
+            return 1
+        },
+    }
+    let summary: str = "wrote ${TARGET}: ${generated.fold_entries} fold entries, "
+    summary.push("${generated.fold_scalars} mapping scalars; ")
+    summary.push("${generated.smart_ranges} smartcase ranges ")
+    summary.push("(${generated.smart_scalars} scalars)\n")
+    std.sys.Stdio.write_out(summary) ?? ()
+    0
+}

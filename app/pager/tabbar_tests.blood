@@ -1,0 +1,126 @@
+namespace mdview.app
+
+priv fn bar_row(labels: [str], active: u64, width: u64) -> str {
+    let bar: TabBar = layout_tab_bar(labels, active, width)
+    let out: str = ""
+    for span in bar.spans {
+        out.push(span.text)
+    }
+    out
+}
+
+test "tabLabels: base names when distinct" {
+    let labels: Vec<str> = tab_labels(["/a/one.md", "/b/two.md"])
+    assert labels.len() == 2
+    assert labels[0] == "one.md"
+    assert labels[1] == "two.md"
+}
+
+test "tabLabels: parent folders added only to tell same-named files apart" {
+    let labels: Vec<str> = tab_labels(["/p/README.md", "/p/docs/README.md", "/p/x.md"])
+    assert labels.len() == 3
+    assert labels[0] == "p/README.md"
+    assert labels[1] == "docs/README.md"
+    assert labels[2] == "x.md"
+}
+
+test "tabLabels: goes deeper until labels differ" {
+    let labels: Vec<str> = tab_labels(["/a/x/y.md", "/b/x/y.md"])
+    assert labels.len() == 2
+    assert labels[0] == "a/x/y.md"
+    assert labels[1] == "b/x/y.md"
+}
+
+test "layoutTabBar: numbers tabs; a full-width reverse-video bar with the active tab cut out" {
+    let bar: TabBar = layout_tab_bar(["a.md", "b.md"], 1, 30)
+    let row: str = ""
+    for span in bar.spans {
+        row.push(span.text)
+    }
+    assert row.trim_end() == " 1:a.md │ 2:b.md"
+    assert display_width(row) == 30
+    for span in bar.spans {
+        let is_active: bool = span.text == " 2:b.md "
+        assert span.style.inverse == !is_active
+        if is_active {
+            assert span.style.bold
+        }
+    }
+}
+
+priv fn columns_slice(row: str, start: u64, end: u64) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let col: u64 = 0
+    let n: u64 = row.len()
+    while at < n {
+        let next: u64 = std.text.next_grapheme(row, at)
+        let cluster: view str = row[at..next]
+        let w: u64 = std.text.grapheme_width(cluster)
+        if col >= start && col < end {
+            out.push(cluster)
+        }
+        col += w
+        at = next
+    }
+    out
+}
+
+test "layoutTabBar: hit ranges line up with the rendered tab text" {
+    let labels: [str] = ["a.md", "longer-name.md", "c.md"]
+    let bar: TabBar = layout_tab_bar(labels, 0, 80)
+    let row: str = ""
+    for span in bar.spans {
+        row.push(span.text)
+    }
+    for hit in bar.hits {
+        let slice: str = columns_slice(row, hit.start, hit.end)
+        assert slice.contains(labels[hit.tab])
+    }
+}
+
+test "layoutTabBar: overflow shows a window containing the active tab, with markers" {
+    let labels: Vec<str> = []
+    for i in 0..20 {
+        labels.push("file-${i}.md")
+    }
+    for active in [0u64, 10, 19] {
+        let bar: TabBar = layout_tab_bar(labels.view_of(), active, 40)
+        let row: str = ""
+        for span in bar.spans {
+            row.push(span.text)
+        }
+        assert display_width(row) <= 40
+        let has_active: bool = false
+        for hit in bar.hits {
+            if hit.tab == active {
+                has_active = true
+            }
+        }
+        assert has_active
+        assert row.starts_with("‹") == (active > 0 && bar.hits[0].tab > 0)
+        assert row.ends_with("›") == (bar.hits[bar.hits.len() - 1].tab < 19)
+    }
+}
+
+test "layoutTabBar: a lone over-wide active tab is truncated to the width" {
+    let labels: [str] = ["xxxxxxxxxxxxxxxxxxxxxxxxx", "yyyyyyyyyyyyyyyyyyyyyyyyy"]
+    let row: str = bar_row(labels, 0, 12)
+    assert display_width(row) <= 12
+}
+
+test "layoutTabBar: CJK labels stay within the width" {
+    let labels: Vec<str> = []
+    for _i in 0..8 {
+        labels.push("日本語のファイル.md")
+    }
+    for active in 0..8 {
+        let row: str = bar_row(labels.view_of(), active, 30)
+        assert display_width(row) <= 30
+    }
+}
+
+test "layoutTabBar: control characters in file names are stripped" {
+    let row: str = bar_row(["evil\x1b]0;x\x07.md", "b.md"], 0, 80)
+    assert !row.contains("\x1b")
+}

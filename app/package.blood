@@ -1,0 +1,9 @@
+Package {
+    name: "mdview.app"
+    src: "."
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "md", source: .Blood },
+        Dep { name: "mdview.term", source: .Path { path: "../term" } }
+    ]
+}

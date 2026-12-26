@@ -1,0 +1,559 @@
+namespace mdview.app
+
+pub enum LoadResult {
+    Ok { source: str }
+    Err { error: str }
+}
+
+/// Read a file's bytes and decode them as UTF-8, replacing invalid byte sequences.
+pub fn load_file(path: str) -> LoadResult needs { std.sys.Fs } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        std.sys.Fs.read_into(path, mut bytes)?
+        let source: str = bytes.into_str_lossy()
+        LoadResult.Ok { source }
+    } catch {
+        std.sys.IoError { kind, path: failed_path } => LoadResult.Err {
+            error: format_open_error(std.sys.IoError { kind, path: failed_path }),
+        },
+    }
+}
+
+/// Format a file-open failure with its errno code and path.
+pub fn format_open_error(err: std.sys.IoError) -> str {
+    let path: str = err.path
+    match err.kind {
+        .NotFound => "ENOENT: no such file or directory, open '${path}'",
+        .Denied => "EACCES: permission denied, open '${path}'",
+        .IsDir => "EISDIR: illegal operation on a directory, read",
+        .NotDir => "ENOTDIR: not a directory, open '${path}'",
+        .Exists => "EEXIST: file already exists, open '${path}'",
+        .Invalid => "EINVAL: invalid argument, open '${path}'",
+        .Other { code } if code == std.os.ELOOP => "ELOOP: too many symbolic links encountered, open '${path}'",
+        .Other { code } if code == std.os.ENAMETOOLONG => "ENAMETOOLONG: name too long, open '${path}'",
+        .Other { code } if code == std.os.EIO => "EIO: i/o error, open '${path}'",
+        .Other { code } if code == std.os.ENOMEM => "ENOMEM: not enough memory, open '${path}'",
+        .Other { code } if code == std.os.ENOSPC => "ENOSPC: no space left on device, open '${path}'",
+        .Other { code } if code == std.os.EROFS => "EROFS: read-only file system, open '${path}'",
+        _ => err.kind.message(),
+    }
+}
+
+@derive(Eq)
+pub struct DirEntry {
+    pub name: str
+    pub is_dir: bool
+}
+
+@derive(Eq)
+pub struct Completion {
+    pub completed: str
+    pub candidates: Vec<str>
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    let n: u64 = s.len()
+    let m: u64 = suffix.len()
+    if n < m {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(s[n - m..], suffix)
+}
+
+/// Whether `name` ends in `.md`, `.markdown` or `.mdx`, ignoring ASCII case.
+pub fn is_markdown_name(name: str) -> bool {
+    ends_with_ci(name, ".md") || ends_with_ci(name, ".markdown") || ends_with_ci(name, ".mdx")
+}
+
+priv fn current_dir() -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => ".",
+    }
+}
+
+/// Lexically resolve `path` against `base` (and the working directory when
+/// relative); no symlinks are followed.
+priv fn finish_lexical_walk(mut w: std.path.ResolveWalk) -> str {
+    loop {
+        match std.path.resolve_next(mut w) {
+            .Some(_) => (),
+            .None => break,
+        }
+    }
+    std.path.resolve_finish(w)
+}
+
+/// Lexically resolve an absolute path without touching the filesystem.
+pub fn normalize_abs_path(path: str) -> str {
+    if !std.path.is_abs(path) {
+        return path.clone()
+    }
+    let w: std.path.ResolveWalk = std.path.resolve_start_in(std.path.PathFlavor.Posix, "", path)
+    finish_lexical_walk(mut w)
+}
+
+pub fn lexical_resolve(base: str, path: str) -> str needs { std.sys.Fs } {
+    if std.path.is_abs(path) {
+        return normalize_abs_path(path)
+    }
+    let joined: str = if base.len() > 0 {
+        std.path.join(base, path)
+    } else {
+        path.clone()
+    }
+    if std.path.is_abs(joined) {
+        let w: std.path.ResolveWalk = std.path.resolve_start_in(std.path.PathFlavor.Posix, "", joined)
+        return finish_lexical_walk(mut w)
+    }
+    let cwd: str = current_dir()
+    let w: std.path.ResolveWalk = std.path.resolve_start_in(std.path.PathFlavor.Posix, cwd, joined)
+    finish_lexical_walk(mut w)
+}
+
+/// Canonical path for "is this file already open?" checks: symlinks resolved
+/// when the target exists, otherwise the lexically resolved path.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } {
+    let resolved: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => return lexical_resolve("", path),
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(resolved)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists { resolved } else { lexical_resolve("", path) }
+}
+
+/// A path for display: relative to the working directory when inside it.
+pub fn display_path(abs_path: str) -> str needs { std.sys.Fs } {
+    let cwd: str = current_dir()
+    let rel: str = std.path.relative(cwd, abs_path)
+    if rel.len() == 0 {
+        return "."
+    }
+    if !rel.starts_with("..") && !std.path.is_abs(rel) {
+        rel
+    } else {
+        abs_path.clone()
+    }
+}
+
+/// Expand a leading "~" or "~/" to the home directory.
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.home_dir() ?? path
+    }
+    if path.starts_with("~/") {
+        let home: str = std.sys.home_dir() ?? ""
+        let out: str = std.text.with_capacity(home.len() + path.len())
+        out.push(home)
+        out.push(path[1..])
+        return out
+    }
+    path.clone()
+}
+
+priv fn has_url_scheme(href: str) -> bool {
+    let b: [u8] = href
+    let n: u64 = b.len
+    if n == 0 {
+        return false
+    }
+    let c0: u8 = b[0]
+    let first_alpha: bool = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+    if !first_alpha {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+        if !ok {
+            break
+        }
+        i += 1
+    }
+    i < n && b[i] == 58
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) }
+    else if b >= 65 && b <= 70 { .Some(b - 55) }
+    else if b >= 97 && b <= 102 { .Some(b - 87) }
+    else { .None }
+}
+
+/// Percent-decode a URI path. A malformed escape or invalid UTF-8 result
+/// yields `None` so the caller can keep the literal path.
+priv fn decode_uri_component(s: str) -> Option<str> {
+    let b: [u8] = s
+    let n: u64 = b.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if c == 37 {
+            if i + 2 >= n {
+                return .None
+            }
+            let hi: u8 = match hex_nibble(b[i + 1]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let lo: u8 = match hex_nibble(b[i + 2]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            out.push_byte((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    if !std.bytes.is_valid_utf8(out.view_of()) {
+        return .None
+    }
+    .Some(out.into_str() ?? "")
+}
+
+/// Resolve a link href from the document at `from_file` to a local markdown
+/// file path, or `None` for URLs, anchors, non-markdown files and malformed
+/// hrefs. A "#fragment" is dropped.
+pub fn resolve_link(href: str, from_file: str) -> Option<str> needs { std.sys.Fs } {
+    if has_url_scheme(href) {
+        return .None
+    }
+    let b: [u8] = href
+    let hash: u64 = std.bytes.find_byte(b, 0, b.len, 35)
+    let path_part: str = if hash < b.len {
+        href[0..hash].clone()
+    } else {
+        href.clone()
+    }
+    if path_part.len() == 0 {
+        return .None
+    }
+    let path: str = decode_uri_component(path_part) ?? path_part
+    if !is_markdown_name(path) {
+        return .None
+    }
+    let dir: str = posix_dirname(from_file)
+    let joined: str = std.path.join(dir, path)
+    .Some(lexical_resolve("", joined))
+}
+
+/// POSIX dirname: drop trailing slashes and the final path component.
+pub fn posix_dirname(p: str) -> str {
+    let b: [u8] = p
+    let n: u64 = b.len
+    if n == 0 {
+        return "."
+    }
+    let end: u64 = n
+    while end > 0 && b[end - 1] == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return "/"
+    }
+    let component_start: u64 = end
+    while component_start > 0 && b[component_start - 1] != '/' {
+        component_start -= 1
+    }
+    if component_start == 0 {
+        return "."
+    }
+    let dir_end: u64 = component_start - 1
+    while dir_end > 0 && b[dir_end - 1] == '/' {
+        dir_end -= 1
+    }
+    if dir_end == 0 {
+        return "/"
+    }
+    p[0..dir_end].clone()
+}
+
+/// POSIX basename: the final path component, without trailing slashes.
+pub fn posix_basename(p: str) -> str {
+    let b: [u8] = p
+    let end: u64 = b.len
+    let trimmed_end: u64 = end
+    while trimmed_end > 0 && b[trimmed_end - 1] == '/' {
+        trimmed_end -= 1
+    }
+    if trimmed_end == 0 {
+        return ""
+    }
+    let start: u64 = trimmed_end
+    while start > 0 && b[start - 1] != '/' {
+        start -= 1
+    }
+    p[start..trimmed_end].clone()
+}
+
+priv fn punct_rank(c: u32) -> u32 {
+    if c == 32 {
+        1
+    } else if c == 95 {
+        2
+    } else if c == 45 {
+        3
+    } else if c == 46 {
+        4
+    } else {
+        c + 8
+    }
+}
+
+struct SortItem {
+    name: str
+    is_dir: bool
+    key: Vec<u32>
+    /// One byte per folded byte: '1' for an uppercase or titlecase source
+    /// scalar, '0' otherwise. Lowercase sorts before uppercase on equal keys.
+    case_order: str
+}
+
+priv fn sort_item(move name: str, is_dir: bool) -> SortItem {
+    let key: Vec<u32> = []
+    let case_order: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 4)
+    for c in name.chars() {
+        let f: FoldScalar = fold_scalar(c)
+        key.push(punct_rank(f.c0))
+        if f.len > 1 {
+            key.push(punct_rank(f.c1))
+        }
+        if f.len > 2 {
+            key.push(punct_rank(f.c2))
+        }
+        let bit: u8 = if is_upper_or_title(c) { 49 } else { 48 }
+        let k: u64 = 0
+        while k < f.len.to_u64() {
+            case_order.push_byte(bit)
+            k += 1
+        }
+    }
+    SortItem { name, is_dir, key, case_order: case_order.into_str() ?? "" }
+}
+
+priv fn cmp_sort_text(a: SortItem, b: SortItem) -> Ordering {
+    let n: u64 = if a.key.len() < b.key.len() { a.key.len() } else { b.key.len() }
+    let i: u64 = 0
+    while i < n {
+        if a.key[i] < b.key[i] {
+            return .Less
+        } else if a.key[i] > b.key[i] {
+            return .Greater
+        }
+        i += 1
+    }
+    if a.key.len() != b.key.len() {
+        return if a.key.len() < b.key.len() { .Less } else { .Greater }
+    }
+    let c1: Ordering = std.text.cmp(a.case_order, b.case_order)
+    if !(c1 is .Equal) {
+        return c1
+    }
+    let c2: Ordering = std.text.cmp(a.name, b.name)
+    if !(c2 is .Equal) {
+        return c2
+    }
+    .Equal
+}
+
+priv fn cmp_sort_item(a: SortItem, b: SortItem) -> Ordering {
+    if a.is_dir != b.is_dir {
+        return if a.is_dir { .Less } else { .Greater }
+    }
+    cmp_sort_text(a, b)
+}
+
+priv fn follow_stat(dir: str, name: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, name)
+    let osp: std.path.OsPath = std.path.OsPath.from_str(path)
+    try {
+        .Some(std.sys.Fs.stat_follow_os(osp)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn raw_os_path(dir: str, raw: [u8]) -> std.path.OsPath {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir.len() + raw.len() + 1)
+    bytes.push_str(dir)
+    let flen: u64 = bytes.len()
+    if flen == 0 || bytes.byte(flen - 1) != 47 {
+        bytes.push_byte(47)
+    }
+    bytes.push_bytes(raw)
+    std.path.OsPath.from_owned_bytes(move bytes)
+}
+
+/// Folders and markdown files in `dir`, folders first, each group sorted by
+/// the file-picker order. Dotfiles are skipped unless `hidden`. Fails if `dir`
+/// is unreadable.
+pub fn list_dir(dir: str, hidden: bool = false) -> Vec<DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing: std.os.DirListing = std.sys.Fs.list_lossless(dir)?
+    let items: Vec<SortItem> = []
+    for entry in move listing.entries {
+        let name: str = entry.name
+        if !hidden && name.starts_with(".") {
+            continue
+        }
+        let is_dir: bool = match entry.kind {
+            .Dir => true,
+            .Symlink => match follow_stat(dir, name) {
+                .Some(st) => st.kind is .Dir,
+                .None => continue,
+            },
+            _ => false,
+        }
+        if is_dir || is_markdown_name(name) {
+            items.push(sort_item(move name, is_dir))
+        }
+    }
+    for raw in listing.invalid {
+        let name: str = std.text.from_utf8_lossy(raw)
+        if !hidden && name.starts_with(".") {
+            continue
+        }
+        let osp: std.path.OsPath = raw_os_path(dir, raw)
+        let lstat: std.sys.Stat = try {
+            std.sys.Fs.stat_os(osp)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let is_dir: bool = match lstat.kind {
+            .Dir => true,
+            .Symlink => {
+                let followed: Option<std.sys.Stat> = try {
+                    let st: std.sys.Stat = std.sys.Fs.stat_follow_os(osp)?
+                    Option.Some { value: st }
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                match followed {
+                    .Some(st) => st.kind is .Dir,
+                    .None => continue,
+                }
+            },
+            _ => false,
+        }
+        if is_dir || is_markdown_name(name) {
+            items.push(sort_item(move name, is_dir))
+        }
+    }
+    items.sort_by { a, b => cmp_sort_item(a, b) }
+    let out: Vec<DirEntry> = Vec.with_capacity(items.len())
+    for item in move items {
+        out.push(DirEntry { name: item.name, is_dir: item.is_dir })
+    }
+    out
+}
+
+priv fn last_slash(s: str) -> Option<u64> {
+    let b: [u8] = s
+    let n: u64 = b.len
+    if n == 0 {
+        return .None
+    }
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        if b[i] == 47 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn common_prefix(a: str, b: str) -> str {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0
+    while i < n && ab[i] == bb[i] {
+        i += 1
+    }
+    while i > 0 && !a.is_char_boundary(i) {
+        i -= 1
+    }
+    a[0..i].clone()
+}
+
+/// Shell-style completion of a typed path, relative to `base_dir`, over
+/// folders and markdown files. A unique folder match gets a trailing "/".
+pub fn complete_path(input: str, base_dir: str) -> Completion needs { std.sys.Fs, std.sys.Env } {
+    let slash: Option<u64> = last_slash(input)
+    let dir_part: str = match slash {
+        .Some(v) => input[0..v + 1].clone(),
+        .None => "",
+    }
+    let prefix: str = match slash {
+        .Some(v) => input[v + 1..].clone(),
+        .None => input.clone(),
+    }
+    let dir_source: str = if dir_part.len() == 0 { "." } else { expand_tilde(dir_part) }
+    let dir_path: str = lexical_resolve(base_dir, dir_source)
+    let hidden: bool = prefix.starts_with(".")
+    let entries: Vec<DirEntry> = try {
+        list_dir(dir_path, hidden)?
+    } catch {
+        std.sys.IoError { .. } => return Completion { completed: input.clone(), candidates: [] },
+    }
+    let hits: Vec<DirEntry> = []
+    for entry in move entries {
+        if entry.name.starts_with(prefix) {
+            hits.push(entry)
+        }
+    }
+    if hits.len() == 0 {
+        return Completion { completed: input.clone(), candidates: [] }
+    }
+    if hits.len() == 1 {
+        let out: str = std.text.with_capacity(dir_part.len() + hits[0].name.len() + 1)
+        out.push(dir_part)
+        out.push(hits[0].name)
+        if hits[0].is_dir {
+            out.push("/")
+        }
+        return Completion { completed: out, candidates: [] }
+    }
+    let common: str = hits[0].name.clone()
+    for i in 1..hits.len() {
+        common = common_prefix(common, hits[i].name)
+    }
+    let out: str = std.text.with_capacity(dir_part.len() + prefix.len() + common.len())
+    out.push(dir_part)
+    if common.len() > prefix.len() {
+        out.push(common)
+    } else {
+        out.push(prefix)
+    }
+    let candidates: Vec<str> = Vec.with_capacity(hits.len())
+    for hit in move hits {
+        let c: str = std.text.with_capacity(hit.name.len() + 1)
+        c.push(hit.name)
+        if hit.is_dir {
+            c.push("/")
+        }
+        candidates.push(c)
+    }
+    Completion { completed: out, candidates }
+}
+
+/// Whether `path` is an existing directory (following symlinks).
+pub fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let osp: std.path.OsPath = std.path.OsPath.from_str(path)
+    try {
+        std.sys.Fs.stat_follow_os(osp)?.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

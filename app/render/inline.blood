@@ -1,0 +1,318 @@
+namespace mdview.app
+
+/// One open inline container while reading md events.
+@derive(Copy)
+priv enum InlineFrameKind {
+    Root
+    Strong
+    Em
+    Del
+    Link
+    Image
+}
+
+priv struct InlineFrame {
+    kind: InlineFrameKind
+    style: Style
+    parent_style: Style
+    href: str
+    log_start: u64
+    last_text: bool
+    last_span: u64
+}
+
+priv struct InlineState {
+    spans: Vec<Span>
+    frames: Vec<InlineFrame>
+    label_log: str
+    image_depth: u64
+}
+
+priv fn InlineState.new(base: Style) -> InlineState {
+    InlineState {
+        spans: [],
+        frames: [InlineFrame {
+            kind: .Root,
+            style: base.clone(),
+            parent_style: base.clone(),
+            href: "",
+            log_start: 0,
+            last_text: false,
+            last_span: 0,
+        }],
+        label_log: "",
+        image_depth: 0,
+    }
+}
+
+priv fn bytes_text(bs: [u8]) -> str {
+    std.text.from_utf8_lossy(bs)
+}
+
+/// Text-token text: soft line breaks become spaces, then terminal controls
+/// are sanitized.
+priv fn inline_text(raw: str) -> str {
+    sanitize_text(raw.replace("\n", " "))
+}
+
+/// Append one text run to the top frame, coalescing with the preceding text
+/// run in the same frame.
+priv fn append_text(mut st: InlineState, text: str) {
+    let top: u64 = st.frames.len() - 1
+    if st.frames[top].last_text {
+        let idx: u64 = st.frames[top].last_span
+        st.spans[idx].text.push(text)
+        return
+    }
+    let style: Style = st.frames[top].style.clone()
+    st.spans.push(Span { text: text.clone(), style })
+    st.frames[top].last_text = true
+    st.frames[top].last_span = st.spans.len() - 1
+}
+
+priv fn pop_frame(mut st: InlineState) -> Option<InlineFrame> {
+    try {
+        .Some(st.frames.pop()?)
+    } catch {
+        std.NotFound {} => .None
+    }
+}
+
+/// Render md inline events to styled spans. `base` is the style object for
+/// this level; all text and escapes directly inside it share that object.
+pub fn parse_inline_spans(
+    mut inlines: md.Inlines,
+    bytes: [u8],
+    base: Style,
+    mut alloc: StyleAlloc,
+) -> Vec<Span> {
+    let st: InlineState = InlineState.new(base)
+    inlines.parse(bytes, |ev| { handle_inline(ev, mut st, mut alloc) })
+    st.spans
+}
+
+/// Like [[parse_inline_spans]] for a table cell: unescape `\|` markers first.
+pub fn parse_cell_spans(
+    mut inlines: md.Inlines,
+    bytes: [u8],
+    base: Style,
+    mut alloc: StyleAlloc,
+) -> Vec<Span> {
+    let st: InlineState = InlineState.new(base)
+    inlines.parse_cell(bytes, |ev| { handle_inline(ev, mut st, mut alloc) })
+    st.spans
+}
+
+priv fn break_text_run(mut st: InlineState) {
+    let top: u64 = st.frames.len() - 1
+    st.frames[top].last_text = false
+}
+
+priv fn top_style(st: InlineState) -> Style {
+    st.frames[st.frames.len() - 1].style.clone()
+}
+
+priv fn push_span(mut st: InlineState, move text: str, move style: Style) {
+    st.spans.push(Span { text, style })
+}
+
+priv fn inline_text_event(text: [u8], mut st: InlineState) {
+    let raw: str = bytes_text(text)
+    st.label_log.push(raw)
+    if st.image_depth == 0 {
+        append_text(mut st, inline_text(raw))
+    }
+}
+
+priv fn inline_code_event(text: [u8], mut st: InlineState, mut alloc: StyleAlloc) {
+    let raw: str = bytes_text(text)
+    st.label_log.push(raw)
+    break_text_run(mut st)
+    if st.image_depth == 0 {
+        let style: Style = alloc.fresh(top_style(st))
+        style.fg = .Some(THEME.inline_code)
+        push_span(mut st, move sanitize_text(raw), move style)
+    }
+}
+
+priv fn inline_html_event(text: [u8], mut st: InlineState, mut alloc: StyleAlloc) {
+    let raw: str = bytes_text(text)
+    st.label_log.push(raw)
+    break_text_run(mut st)
+    if st.image_depth == 0 {
+        let style: Style = alloc.fresh(top_style(st))
+        style.dim = true
+        push_span(mut st, move sanitize_text(raw), move style)
+    }
+}
+
+priv fn inline_autolink_event(
+    kind: md.AutoKind,
+    text: [u8],
+    mut st: InlineState,
+    mut alloc: StyleAlloc,
+) {
+    let shown: str = bytes_text(text)
+    st.label_log.push(shown)
+    break_text_run(mut st)
+    if st.image_depth == 0 {
+        let base: Style = top_style(st)
+        let href: str = match kind {
+            .Uri => shown.clone(),
+            .Email => "mailto:${shown}",
+            .Address => shown.clone(),
+            .Www => "http://${shown}",
+        }
+        let link: Option<str> = if href.len() > 0 { .Some(href.clone()) } else { .None }
+        let link_style: Style = alloc.fresh(base)
+        link_style.underline = true
+        link_style.fg = .Some(THEME.link)
+        link_style.link = link.clone()
+        push_span(mut st, move inline_text(shown), move link_style)
+        if href.len() > 0 && href != shown && href != "mailto:${shown}" {
+            let suffix_style: Style = alloc.fresh(base)
+            suffix_style.fg = .Some(THEME.link_url)
+            suffix_style.link = link
+            push_span(mut st, move sanitize_text(" (${href})"), move suffix_style)
+        }
+    }
+}
+
+priv fn inline_open_event(tag: md.Tag, mut st: InlineState, mut alloc: StyleAlloc) {
+    let parent_style: Style = top_style(st)
+    break_text_run(mut st)
+    let style: Style = alloc.fresh(parent_style)
+    let kind: InlineFrameKind = match tag {
+        .Em => {
+            style.italic = true
+            .Em
+        },
+        .Strong => {
+            style.bold = true
+            .Strong
+        },
+        .Del => {
+            style.strike = true
+            .Del
+        },
+    }
+    st.frames.push(InlineFrame {
+        kind,
+        style,
+        parent_style,
+        href: "",
+        log_start: 0,
+        last_text: false,
+        last_span: 0,
+    })
+}
+
+priv fn inline_close_event(mut st: InlineState) {
+    let top: u64 = st.frames.len() - 1
+    if st.frames[top].kind is .Strong | .Em | .Del {
+        let _ = pop_frame(mut st)
+    }
+}
+
+priv fn inline_link_event(dest: [u8], mut st: InlineState, mut alloc: StyleAlloc) {
+    let parent_style: Style = top_style(st)
+    break_text_run(mut st)
+    let href: str = bytes_text(dest)
+    let link: Option<str> = if href.len() > 0 { .Some(href.clone()) } else { .None }
+    let style: Style = alloc.fresh(parent_style)
+    style.underline = true
+    style.fg = .Some(THEME.link)
+    style.link = link
+    let start: u64 = st.label_log.len()
+    st.frames.push(InlineFrame {
+        kind: .Link,
+        style,
+        parent_style,
+        href,
+        log_start: start,
+        last_text: false,
+        last_span: 0,
+    })
+}
+
+priv fn inline_end_link_event(mut st: InlineState, mut alloc: StyleAlloc) {
+    let popped = pop_frame(mut st)
+    if popped is .Some(frame) {
+        if frame.kind is .Link && st.image_depth == 0 {
+            let label: str = st.label_log[frame.log_start..st.label_log.len()].clone()
+            if frame.href.len() > 0 && frame.href != label && frame.href != "mailto:${label}" {
+                let suffix_style: Style = alloc.fresh(frame.parent_style)
+                suffix_style.fg = .Some(THEME.link_url)
+                suffix_style.link = .Some(frame.href.clone())
+                push_span(mut st, move sanitize_text(" (${frame.href})"), move suffix_style)
+            }
+        }
+    }
+}
+
+priv fn inline_image_event(dest: [u8], mut st: InlineState) {
+    let parent_style: Style = top_style(st)
+    break_text_run(mut st)
+    let href: str = bytes_text(dest)
+    let start: u64 = st.label_log.len()
+    st.frames.push(InlineFrame {
+        kind: .Image,
+        style: parent_style.clone(),
+        parent_style,
+        href,
+        log_start: start,
+        last_text: false,
+        last_span: 0,
+    })
+    st.image_depth += 1
+}
+
+priv fn inline_end_image_event(mut st: InlineState, mut alloc: StyleAlloc) {
+    let popped = pop_frame(mut st)
+    if popped is .Some(frame) {
+        if frame.kind is .Image {
+            if st.image_depth > 0 {
+                st.image_depth -= 1
+            }
+            if st.image_depth == 0 {
+                let label: str = st.label_log[frame.log_start..st.label_log.len()].clone()
+                let shown: str = if label.len() > 0 { label } else { frame.href.clone() }
+                let style: Style = alloc.fresh(frame.parent_style)
+                style.dim = true
+                style.italic = true
+                push_span(mut st, move sanitize_text("[image: ${shown}]"), move style)
+            }
+        }
+    }
+}
+
+priv fn inline_break_event(kind: md.BreakKind, mut st: InlineState) {
+    if kind is .Soft {
+        st.label_log.push("\n")
+        if st.image_depth == 0 {
+            append_text(mut st, " ")
+        }
+    } else {
+        break_text_run(mut st)
+        if st.image_depth == 0 {
+            let style: Style = top_style(st)
+            st.spans.push(Span { text: "\n", style })
+        }
+    }
+}
+
+priv fn handle_inline(ev: md.Inline, mut st: InlineState, mut alloc: StyleAlloc) {
+    match ev {
+        .Text { text } => inline_text_event(text, mut st),
+        .Code { text } => inline_code_event(text, mut st, mut alloc),
+        .Html { text } => inline_html_event(text, mut st, mut alloc),
+        .Autolink { kind, text, .. } => inline_autolink_event(kind, text, mut st, mut alloc),
+        .Open { tag } => inline_open_event(tag, mut st, mut alloc),
+        .Close { .. } => inline_close_event(mut st),
+        .Link { dest, .. } => inline_link_event(dest, mut st, mut alloc),
+        .EndLink => inline_end_link_event(mut st, mut alloc),
+        .Image { dest, .. } => inline_image_event(dest, mut st),
+        .EndImage => inline_end_image_event(mut st, mut alloc),
+        .Break { kind } => inline_break_event(kind, mut st),
+    }
+}

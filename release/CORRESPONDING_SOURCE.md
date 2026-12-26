@@ -14,9 +14,9 @@ source is the Git tag this binary was built from (see the release page).
 
 | Component  | Source |
 | ---        | --- |
-| Bun 1.3.14 | https://github.com/oven-sh/bun/tree/0d9b296af33f2b851fcbf4df3e9ec89751734ba4 |
-| Bun WebKit | https://github.com/oven-sh/WebKit/tree/5488984d20e0dbfe4be2c3ba8fb18eb81a5e0e8b |
-| Bun TinyCC | https://github.com/oven-sh/tinycc/tree/12882eee073cfe5c7621bcfadf679e1372d4537b |
+| Bun 1.5.0  | https://github.com/oven-sh/bun/tree/9749a871ac9f4fec0bc51eea60116890314e5e37 |
+| Bun WebKit | https://github.com/oven-sh/WebKit/tree/98ba5155977261a0fdb17431816ab17b7fff031b |
+| Bun TinyCC | https://github.com/oven-sh/tinycc/tree/05f0fafaa3be31e31d7b4b5c17dc60f62c991171 |
 
 The Bun source contains the build scripts and the TinyCC patch Bun applies. The
 WebKit commit is Bun's exact patched JavaScriptCore/WebKit source.
@@ -25,11 +25,11 @@ WebKit commit is Bun's exact patched JavaScriptCore/WebKit source.
 
 ```sh
 git clone https://github.com/oven-sh/bun.git bun
-git -C bun checkout 0d9b296af33f2b851fcbf4df3e9ec89751734ba4
+git -C bun checkout 9749a871ac9f4fec0bc51eea60116890314e5e37
 
 git clone https://github.com/oven-sh/WebKit.git bun/vendor/WebKit
 git -C bun/vendor/WebKit checkout \
-  5488984d20e0dbfe4be2c3ba8fb18eb81a5e0e8b
+  98ba5155977261a0fdb17431816ab17b7fff031b
 
 cd bun
 bun install --frozen-lockfile

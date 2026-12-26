@@ -65,16 +65,25 @@ function decodeMouse(seq: string): Key | null {
   return null;
 }
 
+// The start of a sequence that a terminal sends and nobody types in one go
+// (after the leading ESC): cursor and editing keys, or a mouse report. The
+// last two may still be unfinished.
+const TERMINAL_SEQUENCE = /^(?:O[A-DFH]|\[(?:[A-DFHZ]|<[\d;]*(?:[Mm]|$)|\d[\d;]*(?:[A-Z~]|$)))/;
+
 /**
  * Stateful decoder of raw stdin chunks into key events. An escape sequence
  * split across reads (lone "\x1b", "\x1b[", unfinished CSI — common over
  * slow connections) is buffered until the next chunk completes it; the owner
  * should call flush() after a short delay so a genuine lone Escape press
- * still registers (the same timing trick vim/less use). Unrecognized
- * complete sequences are dropped.
+ * still registers (the same timing trick vim/less use). A sequence whose
+ * rest arrives only after that is still recognized. Unrecognized complete
+ * sequences are dropped.
  */
 export class KeyDecoder {
   private pending = "";
+  // What the last flush() gave up waiting on, until the next chunk shows
+  // whether it was the start of a sequence.
+  private late = "";
   // stream:true buffers a multi-byte UTF-8 character split across reads
   // instead of emitting replacement characters for each half.
   private readonly utf8 = new TextDecoder("utf-8");
@@ -85,7 +94,12 @@ export class KeyDecoder {
 
   decode(buf: Buffer | string): Key[] {
     const text = typeof buf === "string" ? buf : this.utf8.decode(buf, { stream: true });
-    const s = this.pending + text;
+    let s = this.pending + text;
+    if (this.late && text) {
+      const joined = this.late + text;
+      if (TERMINAL_SEQUENCE.test(joined.slice(1))) s = joined;
+      this.late = "";
+    }
     this.pending = "";
     const keys: Key[] = [];
     let i = 0;
@@ -138,17 +152,17 @@ export class KeyDecoder {
     return keys;
   }
 
-  /** Emit whatever is buffered: a lone ESC becomes an Escape key. */
+  /**
+   * Stop waiting for the rest of what is buffered: a lone ESC becomes an
+   * Escape key. Anything longer is the start of a split sequence and yields
+   * no keys: read as typed text, half a mouse report would switch tabs.
+   */
   flush(): Key[] {
     this.utf8.decode(); // reset streaming state; dangling partial bytes are dropped
-    const p = this.pending;
+    if (!this.pending) return [];
+    this.late = this.pending;
     this.pending = "";
-    if (!p) return [];
-    const keys: Key[] = [{ name: "escape" }];
-    for (const ch of p.slice(1)) {
-      if (ch >= " ") keys.push({ name: "char", ch });
-    }
-    return keys;
+    return this.late.length === 1 ? [{ name: "escape" }] : [];
   }
 }
 

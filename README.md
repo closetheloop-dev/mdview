@@ -1,7 +1,15 @@
 # mdview
 
-A terminal markdown viewer that ships as a single self-contained binary.
-Written in TypeScript, built with [Bun](https://bun.sh).
+A terminal markdown viewer that ships as a single binary. There are two
+implementations of the same program:
+
+| Platform | Written in | Source |
+|---|---|---|
+| `linux-x64`, `linux-arm64` | [Blood](https://github.com/anomalyco/blood) 0.0.23 | `app/`, `cmd/`, `term/` |
+| `darwin-x64`, `darwin-arm64` | TypeScript, built with [Bun](https://bun.sh) 1.5.0 | `src/`, `tests/` |
+
+They look and behave the same, apart from
+[small differences](#differences-between-the-two-versions).
 
 ![mdview rendering its own README.md in a terminal](docs/demo.png)
 
@@ -29,14 +37,16 @@ Or download the archive for your platform (`linux-x64`, `linux-arm64`,
 and extract:
 
 ```sh
-sha256sum -c SHA256SUMS.txt --ignore-missing    # Linux
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing  # macOS (no sha256sum by default)
+grep linux-x64 SHA256SUMS.txt | sha256sum -c          # Linux
+grep darwin-arm64 SHA256SUMS.txt | shasum -a 256 -c   # macOS (no sha256sum by default)
 tar -xzf mdview-<version>-linux-x64.tar.gz
 ./mdview --version
 ```
 
-The binary is fully self-contained — no Bun, Node, or libraries needed on
-the target machine.
+The binary needs no Bun, Node, or other runtime on the target machine. The
+Linux ones are about 1 MB and run on any distribution, including Alpine;
+`linux-x64` needs a CPU with AVX2 (most since 2013). The macOS ones are about
+150 MB, because they contain the Bun runtime.
 
 ### Windows (WSL)
 
@@ -70,7 +80,7 @@ position is kept), so you can leave it open while editing.
 | `/`, `?` | search forward / backward (Enter commits, Esc cancels; smartcase) |
 | `↑` / `↓` in prompt | browse search history (this session, shared by `/` and `?`) |
 | `n` / `N` | next / previous match, relative to the search direction |
-| `Esc` | clear search highlights |
+| `Esc` | clear search highlights and the link selection |
 | `t` | toggle tables between one line per row (cells truncated with `…`) and wrapped cells |
 | mouse wheel | scroll three lines (works over ssh and inside tmux) |
 | `m` | toggle mouse capture off/on, e.g. to select text with the mouse |
@@ -114,6 +124,61 @@ rules. CJK and emoji widths are handled correctly.
 
 ## Development
 
+A change in behavior has to be made in both versions. Both carry the same
+version number, in `package.json` and in `app/cli.blood`.
+
+Build everything as in a release, with all checks and tests of both
+versions. This needs Docker on Linux x64 and nothing else:
+
+```sh
+docker buildx build --target export -o type=local,dest=./out .
+bash scripts/package-binaries.sh v0.3.0   # tar.gz per platform + SHA256SUMS.txt
+```
+
+### Blood version
+
+Install the Blood 0.0.23 toolchain on `PATH` (pinned in `workspace.blood`)
+and Clang, on a Linux x86_64 host with AVX2. The only packages are Blood's
+`md` and its dependencies `ansi` and `html`, locked in `package.lock`.
+
+```sh
+blood pkg fetch      # once: gets the locked packages
+blood check          # typecheck and ownership checks
+blood lint           # soundness, style and dead-code lints
+blood test           # Blood unit and behavior tests
+blood build mdview.main --release -o target/mdview
+
+# Verify app/case_tables.blood matches the pinned Unicode data:
+blood run scripts/generate_case_tables.blood -- --check
+
+# Regenerate app/case_tables.blood from data/CaseFolding.txt and
+# data/SmartcaseRanges.txt:
+blood run scripts/generate_case_tables.blood
+```
+
+Or run them in Docker, without installing Blood or Clang:
+
+```sh
+docker build --target blood-tools -t mdview-blood - < Dockerfile   # once
+docker run --rm -v "$PWD":/src -w /src mdview-blood sh -c 'blood pkg fetch && blood check'
+```
+
+The shipped program's capability surface (read markdown files, list
+folders for the picker and completion, watch open files' folders, read
+stdin, write stdout/stderr — no network, subprocesses, filesystem writes,
+or dynamic code) is enforced by the Blood compiler's package capability
+and FFI checks, and by `app/capabilities_tests.blood`, which scans the
+shipped non-test sources under `app/`, `term/`, and `cmd/` on every test
+run.
+
+This build uses the system's C library, so the program needs a glibc about as
+new as the build machine's (2.34 or newer when built on Debian 13). The
+release is static: install `musl-dev` and `lld`, and add
+`--target x86_64-unknown-linux-musl`, or `aarch64-unknown-linux-musl` with
+`musl-dev:arm64` for ARM.
+
+### TypeScript version
+
 Requires Bun (no Node/npm needed; version pinned in `.bun-version`).
 Dependency versions are exact-pinned; install with `bun install
 --frozen-lockfile` to reproduce the locked tree. The program's capability
@@ -142,18 +207,75 @@ After cloning, enable the pre-commit gate (lint + tests) with:
 ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
 ```
 
-`bun run build` cross-compiles all four release targets into `dist/`
-(~90 MB each — the binary embeds the Bun runtime). CI builds use the
-`Dockerfile` instead (same targets, pinned toolchain, lint + tests as
-build gates); run it locally with:
+It uses the installed Bun if that is the pinned version, and otherwise runs
+the pinned one in Docker.
 
-```sh
-docker buildx build --build-arg VERSION=v0.0.0-local \
-  --target export -o type=local,dest=./out .
-bash scripts/package-binaries.sh v0.0.0-local   # tar.gz per platform + SHA256SUMS.txt
-```
+`bun run build` cross-compiles the two macOS targets into `dist/`. The
+binaries are large because each one contains the Bun runtime.
+
+### Differences between the two versions
+
+The Blood version differs from the TypeScript version in these points:
+
+- **Markdown parsing** uses Blood's `md` package (GFM) instead of
+  `marked`. Rendering follows its events; the renderer removes the single
+  trailing line break that `md` includes at the end of a fenced code block.
+- **HTML entities** such as `&amp;` or `&copy;` are shown as the character
+  (`&`, `©`) by the Blood version, and as written by the TypeScript version.
+- **Terminal width and grapheme measurement** uses Blood's
+  `std.text.str_width`/`grapheme_width`.
+- **File-picker order** differs for accented and other non-ASCII letters and
+  some punctuation. The TypeScript version sorts by Unicode collation (`é`
+  next to `e`). The Blood version ignores case, puts `space < _ < - < .`
+  before everything else and compares the rest by code point (`é` after `z`),
+  with lowercase before uppercase for names that are otherwise equal.
+- **Very deep nesting** (100,000 quotes or list levels) renders in the Blood
+  version; the TypeScript version reports an error or doesn't finish.
+- **Stopping and continuing** the program from outside (`kill -TSTP`, then
+  `fg`) restores the screen, keyboard and mouse in the Blood version, not in
+  the TypeScript version.
+- **A closed stdout** (`mdview file.md >&-`) is an error in the Blood version
+  (exit 1); the TypeScript version says nothing and exits 0. In both, a full
+  disk is an error, and a reader that ends early, as in
+  `mdview file.md | head -1`, is a quiet success.
+
+### Benchmarks
+
+[benchmarks/](benchmarks/README.md) compares the Blood version with the
+TypeScript version, built as for macOS: over 20 times faster to start and to
+show a small file, about 4 to 5 times faster with large files, and less than
+a third of the memory.
 
 ## Architecture
+
+### Blood version
+
+```
+file → md.parse_events → render/inline/table/wrap → Line[] → pager or plain output
+```
+
+- `cmd/` (`mdview`): entry point that supplies the `term.Live`,
+  `SystemFs`, `SystemEnv`, and `SystemStdio` providers and calls
+  `mdview.app.run()`.
+- `app/` (`mdview.app`): CLI parsing and file loading, Markdown renderer
+  and styles, smartcase search and generated Unicode case-fold tables
+  (`app/case_tables.blood`), and the interactive pager (`app/pager/`:
+  tabs, picker, links, session loop). It requests only `.Env`, `.Fs`, and
+  `.Stdio` capabilities.
+- `term/` (`mdview.term`): terminal host service — raw mode and alternate
+  screen, mouse reporting, resize handling, output, and inotify-based
+  live reload. Its native FFI surface is limited to the symbols listed in
+  `term/package.blood`.
+- Rendered lines keep styled spans plus a plain-text copy. ANSI is
+  serialized only at paint time; search runs over plain text and
+  highlights split spans, so escapes are never parsed back. The renderer
+  is pure and unit tested; the terminal layer stays thin.
+- `app/case_tables.blood` is generated from pinned Unicode 17.0.0 data
+  (`data/CaseFolding.txt` and `data/SmartcaseRanges.txt`, the latter from
+  `DerivedGeneralCategory.txt` Lu and Lt) by
+  `scripts/generate_case_tables.blood`.
+
+### TypeScript version
 
 ```
 file → marked.lexer() → tokens → renderBlocks(tokens, width) → Line[] → pager
@@ -166,6 +288,15 @@ so escape codes never need to be parsed back. The renderer is pure and unit
 tested; the TUI layer (raw mode, alternate screen, key decoding) is kept
 thin.
 
+## Releases
+
+The GitHub workflows build all platforms with the `Dockerfile`, which pins
+the Blood and Bun versions. To release, change the version in `package.json`
+and `app/cli.blood` (and its test), run the `release-dryrun` workflow, then
+push a matching tag; details are in `.github/workflows/release.yml`.
+
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Licenses of the parts linked into the binaries:
+[release/blood/THIRD_PARTY_NOTICES](release/blood/THIRD_PARTY_NOTICES) for
+Linux, [release/THIRD_PARTY_NOTICES](release/THIRD_PARTY_NOTICES) for macOS.

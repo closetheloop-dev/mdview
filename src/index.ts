@@ -70,8 +70,15 @@ function main(): void {
     }
     const width = Number(process.env.COLUMNS) || 80;
     const lines = renderBlocks(loaded.tokens, width, { wrapTables });
-    process.stdout.write(`${lines.map((l) => l.plain).join("\n")}\n`);
-    process.exit(0);
+    // Exit only from the callback: a pipe takes what it has room for, the rest
+    // is written later, and exiting before that would drop it.
+    process.stdout.write(`${lines.map((l) => l.plain).join("\n")}\n`, (err) => {
+      // A reader that has gone is not a failure.
+      if (!err || (err as NodeJS.ErrnoException).code === "EPIPE") process.exit(0);
+      console.error(`mdview: cannot write output: ${err.message}`);
+      process.exit(1);
+    });
+    return;
   }
 
   const pager = new Pager({ wrapTables });

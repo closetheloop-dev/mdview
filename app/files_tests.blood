@@ -1,0 +1,337 @@
+namespace mdview.app
+
+test "format_open_error: Node-style messages for the five file-open errors" {
+    assert format_open_error(std.sys.io(std.sys.IoKind.NotFound, "missing.md")) ==
+        "ENOENT: no such file or directory, open 'missing.md'"
+    assert format_open_error(std.sys.io(std.sys.IoKind.IsDir, "adir")) ==
+        "EISDIR: illegal operation on a directory, read"
+    assert format_open_error(std.sys.io(std.sys.IoKind.Denied, "unreadable.md")) ==
+        "EACCES: permission denied, open 'unreadable.md'"
+    assert format_open_error(std.sys.io(
+        std.sys.IoKind.Other { code: std.os.ELOOP },
+        "loop.md",
+    )) == "ELOOP: too many symbolic links encountered, open 'loop.md'"
+    assert format_open_error(std.sys.io(
+        std.sys.IoKind.Other { code: std.os.ENAMETOOLONG },
+        "long.md",
+    )) == "ENAMETOOLONG: name too long, open 'long.md'"
+}
+
+test "load_file: reads any bytes and replaces invalid UTF-8" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-load")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let valid_path: str = std.r#test.TempDir.join(td, "valid.md")?
+        std.sys.write_text(valid_path, "# Héllo\n\nbody\n")?
+        match load_file(valid_path) {
+            .Ok { source } => assert source == "# Héllo\n\nbody\n",
+            .Err { .. } => assert false,
+        }
+
+        let empty_path: str = std.r#test.TempDir.join(td, "empty.md")?
+        std.sys.write_text(empty_path, "")?
+        match load_file(empty_path) {
+            .Ok { source } => assert source == "",
+            .Err { .. } => assert false,
+        }
+
+        let lossy_path: str = std.r#test.TempDir.join(td, "invalid.md")?
+        let raw: Vec<u8> = [0x61, 0xff, 0xe2, 0x82, 0x62]
+        std.sys.Fs.write(lossy_path, raw)?
+        match load_file(lossy_path) {
+            .Ok { source } => assert source == "a\u{FFFD}\u{FFFD}b",
+            .Err { .. } => assert false,
+        }
+    }
+}
+
+test "load_file: missing file, folder and unreadable file match the TypeScript messages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-errors")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let missing: str = std.r#test.TempDir.join(td, "does-not-exist.md")?
+        match load_file(missing) {
+            .Err { error } => assert error == "ENOENT: no such file or directory, open '${missing}'",
+            .Ok { .. } => assert false,
+        }
+
+        let folder: str = std.r#test.TempDir.join(td, "adir")?
+        std.sys.Fs.create_dir(folder)?
+        match load_file(folder) {
+            .Err { error } => assert error == "EISDIR: illegal operation on a directory, read",
+            .Ok { .. } => assert false,
+        }
+
+        let unreadable: str = std.r#test.TempDir.join(td, "unreadable.md")?
+        std.sys.write_text(unreadable, "# unreadable\n")?
+        let fd: std.os.Fd = std.sys.Fs.open(unreadable, std.sys.OpenHow.ReadWrite)?
+        let mode: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, 0)
+        std.sys.Fs.close(move fd)?
+        mode?
+        match load_file(unreadable) {
+            .Err { error } => assert error == "EACCES: permission denied, open '${unreadable}'",
+            .Ok { .. } => assert false,
+        }
+    }
+}
+
+test "load_file: symlink loop and too-long name match the TypeScript messages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-path-errors")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let loop_a: str = std.r#test.TempDir.join(td, "loop_a.md")?
+        let loop_b: str = std.r#test.TempDir.join(td, "loop_b.md")?
+        std.sys.Fs.symlink("loop_b.md", loop_a)?
+        std.sys.Fs.symlink("loop_a.md", loop_b)?
+        match load_file(loop_a) {
+            .Err { error } => assert error == "ELOOP: too many symbolic links encountered, open '${loop_a}'",
+            .Ok { .. } => assert false,
+        }
+
+        let long_name: str = ""
+        for _i in 0..300 { long_name.push("a") }
+        long_name.push(".md")
+        let long_path: str = std.path.join(std.r#test.TempDir.path(td), long_name)
+        match load_file(long_path) {
+            .Err { error } => assert error == "ENAMETOOLONG: name too long, open '${long_path}'",
+            .Ok { .. } => assert false,
+        }
+    }
+}
+
+priv fn files_test_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+test "listDir: folders first, then markdown files, each sorted; others and dotfiles skipped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        for f in ["beta.md", "alpha.md", "alphabet.markdown", "notes.txt", ".hidden.md"] {
+            files_test_write(std.path.join(dir, f), "# x\n")?
+        }
+        std.sys.Fs.create_dir(std.path.join(dir, "zdocs"))?
+        std.sys.Fs.create_dir(std.path.join(dir, "adir"))?
+        files_test_write(std.path.join(dir, "zdocs/guide.md"), "# g\n")?
+        std.sys.Fs.symlink(std.path.join(dir, "zdocs"), std.path.join(dir, "linked"))?
+        std.sys.Fs.symlink(std.path.join(dir, "missing"), std.path.join(dir, "dangling.md"))?
+        let entries: Vec<DirEntry> = list_dir(dir)?
+        assert entries.len() == 6
+        assert entries[0].name == "adir" && entries[0].is_dir
+        assert entries[1].name == "linked" && entries[1].is_dir
+        assert entries[2].name == "zdocs" && entries[2].is_dir
+        assert entries[3].name == "alpha.md" && !entries[3].is_dir
+        assert entries[4].name == "alphabet.markdown" && !entries[4].is_dir
+        assert entries[5].name == "beta.md" && !entries[5].is_dir
+    }
+}
+
+test "listDir: dotfiles included on request" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        files_test_write(std.path.join(dir, "beta.md"), "# x\n")?
+        files_test_write(std.path.join(dir, "alpha.md"), "# x\n")?
+        files_test_write(std.path.join(dir, ".hidden.md"), "# x\n")?
+        let entries: Vec<DirEntry> = list_dir(dir, true)?
+        let found: bool = false
+        for entry in entries {
+            if entry.name == ".hidden.md" {
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "listDir: file-picker order ignores case with punctuation weights and lowercase tie" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-sort")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        for f in ["z.md", "A.md", "a.md", "B.md", "b.md", "_a.md", "-a.md", " a.md"] {
+            files_test_write(std.path.join(dir, f), "# x\n")?
+        }
+        let entries: Vec<DirEntry> = list_dir(dir)?
+        let names: Vec<str> = []
+        for entry in entries {
+            names.push(entry.name.clone())
+        }
+        assert names.len() == 8
+        assert names[0] == " a.md"
+        assert names[1] == "_a.md"
+        assert names[2] == "-a.md"
+        assert names[3] == "a.md"
+        assert names[4] == "A.md"
+        assert names[5] == "b.md"
+        assert names[6] == "B.md"
+        assert names[7] == "z.md"
+    }
+}
+
+test "listDir: non-UTF-8 entry names decode lossily like Node" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-raw")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir.len() + 16)
+        raw.push_str(dir)
+        raw.push_byte('/')
+        raw.push_bytes([98, 97, 100, 255, 46, 109, 100])
+        let osp: std.path.OsPath = std.path.OsPath.from_owned_bytes(move raw)
+        std.sys.Fs.write_os(osp, std.bytes.of_str("x"))?
+        let entries: Vec<DirEntry> = list_dir(dir)?
+        assert entries.len() == 1
+        assert entries[0].name == "bad\u{fffd}.md"
+        assert !entries[0].is_dir
+    }
+}
+
+test "completePath: unique file match completes fully" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        for f in ["beta.md", "alpha.md", "alphabet.markdown", "notes.txt", ".hidden.md"] {
+            files_test_write(std.path.join(dir, f), "# x\n")?
+        }
+        std.sys.Fs.create_dir(std.path.join(dir, "zdocs"))?
+        std.sys.Fs.create_dir(std.path.join(dir, "adir"))?
+        files_test_write(std.path.join(dir, "zdocs/guide.md"), "# g\n")?
+        let c: Completion = complete_path("be", dir)
+        assert c.completed == "beta.md"
+        assert c.candidates.len() == 0
+    }
+}
+
+test "completePath: unique folder match gets a trailing slash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.create_dir(std.path.join(dir, "zdocs"))?
+        let c: Completion = complete_path("zd", dir)
+        assert c.completed == "zdocs/"
+        assert c.candidates.len() == 0
+    }
+}
+
+test "completePath: ambiguous matches complete shared prefix and list candidates" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        for f in ["alpha.md", "alphabet.markdown"] {
+            files_test_write(std.path.join(dir, f), "# x\n")?
+        }
+        let c: Completion = complete_path("al", dir)
+        assert c.completed == "alpha"
+        assert c.candidates.len() == 2
+        assert c.candidates[0] == "alpha.md"
+        assert c.candidates[1] == "alphabet.markdown"
+    }
+}
+
+test "completePath: completes inside subfolders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.create_dir(std.path.join(dir, "zdocs"))?
+        files_test_write(std.path.join(dir, "zdocs/guide.md"), "# g\n")?
+        let c: Completion = complete_path("zdocs/g", dir)
+        assert c.completed == "zdocs/guide.md"
+    }
+}
+
+test "completePath: no match or unreadable folder leaves the input unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let c1: Completion = complete_path("nothing", dir)
+        assert c1.completed == "nothing"
+        assert c1.candidates.len() == 0
+        let c2: Completion = complete_path("nope/x", dir)
+        assert c2.completed == "nope/x"
+        assert c2.candidates.len() == 0
+    }
+}
+
+test "completePath: dotfiles complete only when the prefix starts with a dot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        files_test_write(std.path.join(dir, ".hidden.md"), "# x\n")?
+        let c: Completion = complete_path(".hid", dir)
+        assert c.completed == ".hidden.md"
+    }
+}
+
+test "displayPath: relative inside the working directory, absolute outside it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cwd: str = std.sys.Fs.resolve(".")?
+        assert display_path(cwd) == "."
+        assert display_path(std.path.join(cwd, "docs/a.md")) == "docs/a.md"
+        assert display_path("/elsewhere/a.md") == "/elsewhere/a.md"
+    }
+}
+
+test "expandTilde: expands ~ and ~/ only" {
+    provide { std.sys.SystemEnv } {
+        let home: str = std.sys.home_dir() ?? ""
+        assert home.len() > 0
+        assert expand_tilde("~") == home
+        assert expand_tilde("~/a.md") == "${home}/a.md"
+        assert expand_tilde("a~/b") == "a~/b"
+    }
+}
+
+test "realPath: resolves symlinks, falls back to lexical path when missing or dangling" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-real")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let target: str = std.path.join(dir, "real.md")
+        files_test_write(target, "# x\n")?
+        let link: str = std.path.join(dir, "link.md")
+        std.sys.Fs.symlink(target, link)?
+        let dangling: str = std.path.join(dir, "dangling.md")
+        std.sys.Fs.symlink(std.path.join(dir, "missing.md"), dangling)?
+        assert real_path(link) == real_path(target)
+        let missing: str = std.path.join(dir, "missing.md")
+        assert real_path(missing) == missing
+        assert real_path(dangling) == dangling
+    }
+}
+
+test "isDirectory: follows symlinks and is false for files, dangling links and missing paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mdview-isdir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let sub: str = std.path.join(dir, "sub")
+        std.sys.Fs.create_dir(sub)?
+        let file: str = std.path.join(dir, "a.md")
+        files_test_write(file, "# x\n")?
+        let link_dir: str = std.path.join(dir, "link_dir")
+        std.sys.Fs.symlink(sub, link_dir)?
+        let link_file: str = std.path.join(dir, "link_file")
+        std.sys.Fs.symlink(file, link_file)?
+        let dangling: str = std.path.join(dir, "dangling")
+        std.sys.Fs.symlink(std.path.join(dir, "missing"), dangling)?
+        assert is_directory(dir)
+        assert is_directory(sub)
+        assert is_directory(link_dir)
+        assert !is_directory(file)
+        assert !is_directory(link_file)
+        assert !is_directory(dangling)
+        assert !is_directory(std.path.join(dir, "missing"))
+    }
+}

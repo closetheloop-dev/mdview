@@ -1,0 +1,404 @@
+namespace mdview.app
+
+priv const MIN_COL: u64 = 3;
+/// The table border style is one shared object across all tables.
+priv const TABLE_BORDER_STYLE_ID: u64 = 1;
+
+priv struct TableCell {
+    spans: Vec<Span>
+    width: u64
+}
+
+priv fn table_border_style() -> Style {
+    Style { fg: .Some(THEME.border), id: TABLE_BORDER_STYLE_ID }
+}
+
+priv fn join_span_text(spans: [Span]) -> str {
+    let total: u64 = 0
+    for span in spans {
+        total += span.text.len()
+    }
+    let out: str = std.text.with_capacity(total)
+    for span in spans {
+        out.push(span.text)
+    }
+    out
+}
+
+priv fn parse_table_cell(mut inlines: md.Inlines, bytes: [u8], mut alloc: StyleAlloc) -> TableCell {
+    let base: Style = alloc.fresh(Style {})
+    let raw: Vec<Span> = parse_cell_spans(mut inlines, bytes, base, mut alloc)
+    let spans: Vec<Span> = Vec.with_capacity(raw.len())
+    for span in move raw {
+        let Span { text, style } = span
+        spans.push(Span { text: text.replace("\n", " "), style })
+    }
+    let width: u64 = display_width(join_span_text(spans.view_of()))
+    TableCell { spans, width }
+}
+
+priv fn table_align_at(aligns: [md.Align], i: u64) -> md.Align {
+    if i < aligns.len() {
+        aligns[i]
+    } else {
+        .None
+    }
+}
+
+priv fn border_text(col_widths: [u64], left: str, mid: str, right: str) -> str {
+    let cap: u64 = left.len() + right.len() + col_widths.len() * mid.len()
+    for w in col_widths {
+        cap += (w + 2) * 3
+    }
+    let out: str = std.text.with_capacity(cap)
+    out.push(left)
+    for i in 0..col_widths.len() {
+        if i > 0 {
+            out.push(mid)
+        }
+        out.push(std.text.repeat("─", col_widths[i] + 2))
+    }
+    out.push(right)
+    out
+}
+
+priv fn emit_border_line(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    col_widths: [u64],
+    left: str,
+    mid: str,
+    right: str,
+) {
+    let text: str = border_text(col_widths, left, mid, right)
+    let spans: Vec<Span> = [Span { text, style: table_border_style() }]
+    emit_seq_line(mut st, mut alloc, spans)
+}
+
+priv fn append_cell_spans(
+    mut out: Vec<Span>,
+    col_width: u64,
+    align: md.Align,
+    move cell: TableCell,
+    header: bool,
+    mut alloc: StyleAlloc,
+) {
+    let pad: u64 = if col_width > cell.width { col_width - cell.width } else { 0 }
+    let pad_left: u64 = if align is .Right {
+        pad
+    } else if align is .Center {
+        pad / 2
+    } else {
+        0
+    }
+    let pad_right: u64 = pad - pad_left
+    out.push(Span {
+        text: std.text.repeat(" ", pad_left + 1),
+        style: alloc.fresh(Style {}),
+    })
+    if header {
+        for span in move cell.spans {
+            let Span { text, style } = span
+            let mapped: Style = alloc.fresh(style)
+            mapped.bold = true
+            out.push(Span { text, style: mapped })
+        }
+    } else {
+        for span in move cell.spans {
+            out.push(span)
+        }
+    }
+    out.push(Span {
+        text: std.text.repeat(" ", pad_right + 1),
+        style: alloc.fresh(Style {}),
+    })
+}
+
+priv fn content_line(
+    move cells: Vec<TableCell>,
+    col_widths: [u64],
+    aligns: [md.Align],
+    header: bool,
+    mut alloc: StyleAlloc,
+) -> Vec<Span> {
+    let out: Vec<Span> = Vec.with_capacity(col_widths.len() * 4 + 1)
+    out.push(Span { text: "│", style: table_border_style() })
+    let i: u64 = 0
+    for cell in move cells {
+        if i >= col_widths.len() {
+            continue
+        }
+        append_cell_spans(
+            mut out,
+            col_widths[i],
+            table_align_at(aligns, i),
+            move cell,
+            header,
+            mut alloc,
+        )
+        out.push(Span { text: "│", style: table_border_style() })
+        i += 1
+    }
+    while i < col_widths.len() {
+        let empty: TableCell = TableCell { spans: [], width: 0 }
+        append_cell_spans(
+            mut out,
+            col_widths[i],
+            table_align_at(aligns, i),
+            move empty,
+            header,
+            mut alloc,
+        )
+        out.push(Span { text: "│", style: table_border_style() })
+        i += 1
+    }
+    out
+}
+
+priv fn truncate_cell(move cell: TableCell, max_width: u64, mut alloc: StyleAlloc) -> TableCell {
+    let budget: u64 = if max_width > 0 { max_width - 1 } else { 0 }
+    let spans: Vec<Span> = []
+    let used: u64 = 0
+    let stopped: bool = false
+    for span in move cell.spans {
+        if stopped {
+            continue
+        }
+        let Span { text, style } = span
+        let at: u64 = 0
+        let n: u64 = text.len()
+        let buf: str = ""
+        while at < n {
+            let next: u64 = std.text.next_grapheme(text, at)
+            let cluster: view str = text[at..next]
+            let w: u64 = std.text.grapheme_width(cluster)
+            if used + w > budget {
+                if buf.len() > 0 {
+                    spans.push(Span { text: buf.clone(), style: style.clone() })
+                }
+                stopped = true
+                break
+            }
+            buf.push(cluster)
+            used += w
+            at = next
+        }
+        if !stopped && buf.len() > 0 {
+            spans.push(Span { text: buf, style })
+        }
+    }
+    spans.push(Span { text: "…", style: alloc.fresh(Style { dim: true }) })
+    TableCell { spans, width: used + 1 }
+}
+
+priv fn emit_truncated_row(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    move row: Vec<TableCell>,
+    col_widths: [u64],
+    aligns: [md.Align],
+    header: bool,
+) {
+    let ncols: u64 = col_widths.len()
+    let fitted: Vec<TableCell> = Vec.with_capacity(ncols)
+    for cell in move row {
+        if fitted.len() >= ncols {
+            continue
+        }
+        let idx: u64 = fitted.len()
+        if cell.width > col_widths[idx] {
+            fitted.push(truncate_cell(move cell, col_widths[idx], mut alloc))
+        } else {
+            fitted.push(move cell)
+        }
+    }
+    if fitted.len() < ncols {
+        fitted.reserve(ncols - fitted.len())
+        while fitted.len() < ncols {
+            fitted.push(TableCell { spans: [], width: 0 })
+        }
+    }
+    let spans: Vec<Span> = content_line(move fitted, col_widths, aligns, header, mut alloc)
+    emit_seq_line(mut st, mut alloc, spans)
+}
+
+priv fn emit_wrapped_row(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    move row: Vec<TableCell>,
+    col_widths: [u64],
+    aligns: [md.Align],
+    header: bool,
+) {
+    let ncols: u64 = col_widths.len()
+    let wrapped: Vec<Vec<Vec<Span>>> = Vec.with_capacity(ncols)
+    for cell in move row {
+        if wrapped.len() >= ncols {
+            continue
+        }
+        let col_width: u64 = col_widths[wrapped.len()]
+        wrapped.push(wrap_spans(cell.spans.view_of(), col_width))
+    }
+    let no_spans: Vec<Span> = []
+    while wrapped.len() < ncols {
+        let col_width: u64 = col_widths[wrapped.len()]
+        wrapped.push(wrap_spans(no_spans.view_of(), col_width))
+    }
+    let height: u64 = 0
+    for cell_lines in wrapped {
+        if cell_lines.len() > height {
+            height = cell_lines.len()
+        }
+    }
+    let row_height: u64 = if height > 0 { height } else { 1 }
+    for k in 0..row_height {
+        let cells: Vec<TableCell> = Vec.with_capacity(ncols)
+        for i in 0..ncols {
+            let spans: Vec<Span> = if k < wrapped[i].len() {
+                std.mem.take(mut wrapped[i][k])
+            } else {
+                []
+            }
+            let width: u64 = display_width(join_span_text(spans.view_of()))
+            cells.push(TableCell { spans, width })
+        }
+        let spans: Vec<Span> = content_line(cells, col_widths, aligns, header, mut alloc)
+        emit_seq_line(mut st, mut alloc, spans)
+    }
+}
+
+priv fn parse_table_body(
+    mut inlines: md.Inlines,
+    table_text: [u8],
+    layout: md.TableLayout,
+    ncols: u64,
+    mut alloc: StyleAlloc,
+) -> Vec<Vec<TableCell>> {
+    let rows: Vec<Vec<TableCell>> = []
+    let body_at: u64 = layout.body
+    while body_at < table_text.len {
+        let nl: u64 = std.bytes.find_byte(table_text, body_at, table_text.len, 10)
+        let row_end: u64 = if nl < table_text.len { nl } else { table_text.len }
+        let row: [u8] = table_text[body_at..row_end]
+        let spans: Vec<md.Span> = []
+        md.split_table_row(row, mut spans)
+        let cells: Vec<TableCell> = []
+        let take: u64 = std.num.min<u64>(spans.len(), ncols)
+        for k in 0..take {
+            let sp: md.Span = spans[k]
+            cells.push(parse_table_cell(mut inlines, sp.slice(row), mut alloc))
+        }
+        if cells.len() < ncols {
+            cells.reserve(ncols - cells.len())
+            while cells.len() < ncols {
+                cells.push(TableCell { spans: [], width: 0 })
+            }
+        }
+        rows.push(cells)
+        body_at = if nl < table_text.len { nl + 1 } else { table_text.len }
+    }
+    rows
+}
+
+priv fn measure_column_widths(
+    header: [TableCell],
+    rows: [Vec<TableCell>],
+    ncols: u64,
+) -> Vec<u64> {
+    let col_widths: Vec<u64> = Vec.with_capacity(ncols)
+    for i in 0..ncols {
+        let column_width: u64 = MIN_COL
+        if header[i].width > column_width {
+            column_width = header[i].width
+        }
+        for row in rows {
+            if i < row.len() && row[i].width > column_width {
+                column_width = row[i].width
+            }
+        }
+        col_widths.push(column_width)
+    }
+    col_widths
+}
+
+priv fn shrink_column_widths(mut col_widths: Vec<u64>, width: u64) {
+    let ncols: u64 = col_widths.len()
+    let total: u64 = 1 + 3 * ncols
+    for w in col_widths {
+        total += w
+    }
+    while total > width {
+        let widest: u64 = 0
+        let max_width: u64 = col_widths[0]
+        for i in 1..ncols {
+            if col_widths[i] > max_width {
+                max_width = col_widths[i]
+                widest = i
+            }
+        }
+        if col_widths[widest] <= MIN_COL {
+            break
+        }
+        col_widths[widest] -= 1
+        total -= 1
+    }
+}
+
+priv fn render_table(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    mut inlines: md.Inlines,
+    data: [u8],
+    columns: [md.TableColumn],
+    text: md.Span,
+    layout: md.TableLayout,
+    width: u64,
+    wrap: bool,
+) {
+    let ncols: u64 = layout.end - layout.start
+    if ncols == 0 {
+        return
+    }
+    let table_text: [u8] = text.slice(data)
+    let header: Vec<TableCell> = Vec.with_capacity(ncols)
+    let aligns: Vec<md.Align> = Vec.with_capacity(ncols)
+    for c in layout.start..layout.end {
+        let col: md.TableColumn = columns[c]
+        aligns.push(col.align)
+        header.push(parse_table_cell(mut inlines, col.cell.slice(table_text), mut alloc))
+    }
+    let rows: Vec<Vec<TableCell>> = parse_table_body(
+        mut inlines,
+        table_text,
+        layout,
+        ncols,
+        mut alloc,
+    )
+    let col_widths: Vec<u64> = measure_column_widths(
+        header.view_of(),
+        rows.view_of(),
+        ncols,
+    )
+    shrink_column_widths(mut col_widths, width)
+
+    emit_border_line(mut st, mut alloc, col_widths.view_of(), "┌", "┬", "┐")
+    if wrap {
+        emit_wrapped_row(mut st, mut alloc, move header, col_widths.view_of(), aligns.view_of(), true)
+    } else {
+        emit_truncated_row(mut st, mut alloc, move header, col_widths.view_of(), aligns.view_of(), true)
+    }
+    emit_border_line(mut st, mut alloc, col_widths.view_of(), "├", "┼", "┤")
+    let row_index: u64 = 0
+    for row in move rows {
+        if wrap && row_index > 0 {
+            emit_border_line(mut st, mut alloc, col_widths.view_of(), "├", "┼", "┤")
+        }
+        if wrap {
+            emit_wrapped_row(mut st, mut alloc, move row, col_widths.view_of(), aligns.view_of(), false)
+        } else {
+            emit_truncated_row(mut st, mut alloc, move row, col_widths.view_of(), aligns.view_of(), false)
+        }
+        row_index += 1
+    }
+    emit_border_line(mut st, mut alloc, col_widths.view_of(), "└", "┴", "┘")
+}

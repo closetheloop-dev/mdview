@@ -1,12 +1,10 @@
-// Local cross-compile of self-contained binaries into dist/.
+// Local cross-compile of the TypeScript version into dist/.
 // CI builds use the Dockerfile (same targets, pinned Bun image) instead;
-// keep the target lists in sync. Version comes from package.json here,
-// from the git tag in CI.
+// keep the target lists in sync. Linux is missing here because releases use
+// the Blood version for it.
 export {};
 
 const TARGETS = [
-  { target: "bun-linux-x64", suffix: "linux-x64" },
-  { target: "bun-linux-arm64", suffix: "linux-arm64" },
   { target: "bun-darwin-x64", suffix: "darwin-x64" },
   { target: "bun-darwin-arm64", suffix: "darwin-arm64" },
 ];

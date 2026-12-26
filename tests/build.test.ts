@@ -10,6 +10,19 @@ describe("Docker build context", () => {
     expect(copyData).toBeGreaterThanOrEqual(0);
     expect(runTests).toBeGreaterThan(copyData);
   });
+
+  test("uses the Bun version pinned in .bun-version", async () => {
+    const pinned = (await Bun.file(new URL("../.bun-version", import.meta.url)).text()).trim();
+    expect(dockerfile).toContain(`FROM docker.io/oven/bun:${pinned}@sha256:`);
+  });
+});
+
+describe("version", () => {
+  test("the TypeScript and Blood versions carry the same number", async () => {
+    const pkg = await Bun.file(new URL("../package.json", import.meta.url)).json();
+    const blood = await Bun.file(new URL("../app/cli.blood", import.meta.url)).text();
+    expect(blood).toContain(`pub const VERSION: str = "v${pkg.version}"`);
+  });
 });
 
 describe("release licensing", () => {
@@ -20,6 +33,16 @@ describe("release licensing", () => {
     for (const needle of ["marked", "Unicode", "Bun", "JavaScriptCore", "tinycc", "LGPL"]) {
       expect(notices).toContain(needle);
     }
+  });
+
+  test("the notices for the Blood version cover what is linked into it", async () => {
+    const notices = await Bun.file(
+      new URL("../release/blood/THIRD_PARTY_NOTICES", import.meta.url),
+    ).text();
+    for (const needle of ["`md`, `ansi` and `html`", "musl", "UNICODE LICENSE V3", "WHATWG"]) {
+      expect(notices).toContain(needle);
+    }
+    expect(notices).toContain("BSD 3-Clause License\n\nRedistribution and use");
   });
 
   test("the full LGPL texts are present for the statically linked runtime", async () => {
@@ -34,26 +57,28 @@ describe("release licensing", () => {
       new URL("../release/CORRESPONDING_SOURCE.md", import.meta.url),
     ).text();
     // Pinned component commits and the relink entry points must be present.
-    expect(doc).toContain("0d9b296af33f2b851fcbf4df3e9ec89751734ba4"); // Bun
-    expect(doc).toContain("5488984d20e0dbfe4be2c3ba8fb18eb81a5e0e8b"); // WebKit
-    expect(doc).toContain("12882eee073cfe5c7621bcfadf679e1372d4537b"); // TinyCC
+    expect(doc).toContain("9749a871ac9f4fec0bc51eea60116890314e5e37"); // Bun
+    expect(doc).toContain("98ba5155977261a0fdb17431816ab17b7fff031b"); // WebKit
+    expect(doc).toContain("05f0fafaa3be31e31d7b4b5c17dc60f62c991171"); // TinyCC
     expect(doc).toContain("bun run build:release:local");
   });
 
-  test("packaging script ships every license file in every archive", async () => {
+  test("packaging script ships the right license files in every archive", async () => {
     const script = await Bun.file(
       new URL("../scripts/package-binaries.sh", import.meta.url),
     ).text();
-    // Source paths (LICENSE at root, notices in release/) and the flat
-    // basenames tarred into each archive.
+    // The lists for the Blood binaries (Linux) and the Bun binaries (macOS).
     expect(script).toContain(
-      "NOTICE_SRC=(LICENSE release/THIRD_PARTY_NOTICES release/LGPL-2.0.txt release/LGPL-2.1.txt release/CORRESPONDING_SOURCE.md)",
+      "BLOOD_NOTICES=(LICENSE release/blood/THIRD_PARTY_NOTICES out/notices/BLOOD-LICENSE.txt out/notices/BLOOD-THIRD-PARTY-NOTICES.md out/notices/MUSL-COPYRIGHT.txt)",
+    );
+    expect(script).toContain(
+      "BUN_NOTICES=(LICENSE release/THIRD_PARTY_NOTICES release/LGPL-2.0.txt release/LGPL-2.1.txt release/CORRESPONDING_SOURCE.md)",
     );
     // Regex (not a string) so the literal ${...} shell syntax isn't read as
     // a JS template placeholder. Pins the versioned archive name so a dropped
     // $VERSION can't slip through.
     expect(script).toMatch(
-      /tar -C "out\/\$p" -czf "assets\/mdview-\$VERSION-\$p\.tar\.gz" mdview "\$\{NOTICE_NAMES\[@\]\}"/,
+      /tar -C "\$stage\/\$p" .*-czf "assets\/mdview-\$VERSION-\$p\.tar\.gz" mdview "\$\{notices\[@\]##\*\/\}"/,
     );
     // The leading v is stripped so archive names use the bare version (0.1.0).
     expect(script).toMatch(/VERSION="\$\{VERSION#v\}"/);

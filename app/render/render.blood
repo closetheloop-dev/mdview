@@ -1,0 +1,638 @@
+namespace mdview.app
+
+@derive(Copy)
+pub struct RenderOptions {
+    /// Wrap table cells onto multiple lines instead of truncating them.
+    pub wrap_tables: bool = false
+}
+
+/// Upper bound on any render width, keeping hostile COLUMNS values from
+/// overflowing or allocating unbounded rules. Terminal widths are far below.
+pub const MAX_RENDER_WIDTH: u64 = 1_000_000
+
+@derive(Copy, Eq)
+priv enum FrameKind {
+    Root
+    Quote
+    Item
+    List
+}
+
+priv struct Frame {
+    kind: FrameKind = .Root
+    /// Separate blocks in this sequence with a blank line.
+    join_blank: bool = false
+    /// Whether this sequence already emitted a block.
+    has_blocks: bool = false
+    /// An opened block still waits for its first line.
+    block_pending: bool = false
+    /// Width available for content inside this frame.
+    width: u64 = 0
+    parent_frame: u64 = 0
+    bar_style: Style = Style {}
+    bullet: str = ""
+    pad: str = ""
+    /// Index of the next line delivered to this list item.
+    item_line: u64 = 0
+    list_frame: u64 = 0
+    loose: bool = false
+    ordered: bool = false
+    start: u64 = 0
+    item_count: u64 = 0
+    /// Whether a loose list item has already emitted a line.
+    list_emitted: bool = false
+}
+
+priv struct RenderState {
+    lines: Vec<Line>
+    block_starts: Vec<u64>
+    frames: Vec<Frame>
+    sequence_owner: u64
+    wrap_tables: bool
+}
+
+priv struct PrefixPiece {
+    text: str
+    style: Style
+}
+
+priv struct DeliverTask {
+    owner: u64
+    flush_seq: bool
+    prefixes: Vec<PrefixPiece>
+    content: Vec<Span>
+    has_text: bool
+}
+
+priv fn RenderState.new(width: u64, wrap_tables: bool) -> RenderState {
+    let root: Frame = Frame {
+        kind: .Root,
+        join_blank: true,
+        width,
+    }
+    RenderState {
+        lines: [],
+        block_starts: [],
+        frames: [root],
+        sequence_owner: 0,
+        wrap_tables,
+    }
+}
+
+priv fn spans_have_text(spans: [Span]) -> bool {
+    for span in spans {
+        if span.text.len() > 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pop_task(mut tasks: Vec<DeliverTask>) -> Option<DeliverTask> {
+    try {
+        .Some(tasks.pop()?)
+    } catch {
+        std.NotFound {} => .None
+    }
+}
+
+priv fn pop_state_frame(mut st: RenderState) -> Option<Frame> {
+    try {
+        .Some(st.frames.pop()?)
+    } catch {
+        std.NotFound {} => .None
+    }
+}
+
+/// Deliver a line produced at the sequence owned by `start_owner`. Prefixes
+/// and content are built outward iteratively so deep containers add no
+/// recursion and no line copies.
+priv fn deliver(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    start_owner: u64,
+    start_flush: bool,
+    move start_prefixes: Vec<PrefixPiece>,
+    move start_content: Vec<Span>,
+    start_has_text: bool,
+) {
+    let tasks: Vec<DeliverTask> = []
+    tasks.push(DeliverTask {
+        owner: start_owner,
+        flush_seq: start_flush,
+        prefixes: start_prefixes,
+        content: start_content,
+        has_text: start_has_text,
+    })
+    while tasks.len() > 0 {
+        let .Some(task) = pop_task(mut tasks) else { break }
+        let o: u64 = task.owner
+        if task.flush_seq {
+            task.flush_seq = false
+            if st.frames[o].block_pending {
+                st.frames[o].block_pending = false
+                let separate: bool = st.frames[o].has_blocks && st.frames[o].join_blank
+                st.frames[o].has_blocks = true
+                if o == 0 {
+                    if separate {
+                        st.lines.push(Line { spans: [], plain: "" })
+                    }
+                    st.block_starts.push(st.lines.len())
+                } else if separate {
+                    tasks.push(DeliverTask {
+                        owner: o,
+                        flush_seq: false,
+                        prefixes: move task.prefixes,
+                        content: move task.content,
+                        has_text: task.has_text,
+                    })
+                    tasks.push(DeliverTask {
+                        owner: o,
+                        flush_seq: false,
+                        prefixes: [],
+                        content: [],
+                        has_text: false,
+                    })
+                    continue
+                }
+            }
+        }
+        if st.frames[o].kind is .Root {
+            let prefixes: Vec<PrefixPiece> = move task.prefixes
+            prefixes.reverse()
+            let content: Vec<Span> = move task.content
+            let spans: Vec<Span> = Vec.with_capacity(prefixes.len() + content.len())
+            for prefix in move prefixes {
+                spans.push(Span { text: prefix.text, style: prefix.style })
+            }
+            for span in move content {
+                spans.push(span)
+            }
+            st.lines.push(mk_line(spans))
+            continue
+        }
+        if st.frames[o].kind is .Quote {
+            task.prefixes.push(PrefixPiece {
+                text: "│ ",
+                style: st.frames[o].bar_style.clone(),
+            })
+            task.has_text = true
+        } else if st.frames[o].kind is .Item {
+            let j: u64 = st.frames[o].item_line
+            if j > 0 && !task.has_text {
+                task.prefixes.clear()
+                task.content.clear()
+                task.has_text = false
+            } else {
+                let prefix_text: str = if j == 0 {
+                    st.frames[o].bullet.clone()
+                } else {
+                    st.frames[o].pad.clone()
+                }
+                let style: Style = if j == 0 {
+                    alloc.fresh(Style { bold: true })
+                } else {
+                    alloc.fresh(Style {})
+                }
+                task.prefixes.push(PrefixPiece { text: prefix_text, style })
+                task.has_text = true
+            }
+            st.frames[o].item_line = j + 1
+            let li: u64 = st.frames[o].list_frame
+            st.frames[li].list_emitted = true
+        }
+        let parent: u64 = st.frames[o].parent_frame
+        tasks.push(DeliverTask {
+            owner: parent,
+            flush_seq: true,
+            prefixes: move task.prefixes,
+            content: move task.content,
+            has_text: task.has_text,
+        })
+    }
+}
+
+priv fn emit_seq_line(mut st: RenderState, mut alloc: StyleAlloc, move spans: Vec<Span>) {
+    let has_text: bool = spans_have_text(spans.view_of())
+    let owner: u64 = st.sequence_owner
+    deliver(mut st, mut alloc, owner, true, [], move spans, has_text)
+}
+
+priv fn emit_blank_at_seq(mut st: RenderState, mut alloc: StyleAlloc, owner: u64) {
+    deliver(mut st, mut alloc, owner, true, [], [], false)
+}
+
+priv fn emit_blank_through_owner(mut st: RenderState, mut alloc: StyleAlloc, owner: u64) {
+    deliver(mut st, mut alloc, owner, false, [], [], false)
+}
+
+priv fn cancel_pending_if_any(mut st: RenderState, owner: u64) {
+    if st.frames[owner].block_pending {
+        st.frames[owner].block_pending = false
+    }
+}
+
+priv fn open_quote(mut st: RenderState, mut alloc: StyleAlloc) {
+    let cur: u64 = st.sequence_owner
+    st.frames[cur].block_pending = true
+    let parent_width: u64 = st.frames[cur].width
+    let inner_width: u64 = if parent_width <= 2 { 1 } else { parent_width - 2 }
+    let bar_style: Style = alloc.fresh(Style { fg: .Some(THEME.border) })
+    let idx: u64 = st.frames.len()
+    st.frames.push(Frame {
+        kind: .Quote,
+        join_blank: true,
+        width: inner_width,
+        parent_frame: cur,
+        bar_style,
+    })
+    st.sequence_owner = idx
+}
+
+priv fn close_quote(mut st: RenderState) {
+    let top: u64 = st.frames.len() - 1
+    if st.frames[top].kind is .Quote {
+        let parent: u64 = st.frames[top].parent_frame
+        let _ = pop_state_frame(mut st)
+        st.sequence_owner = parent
+        if st.frames[parent].block_pending {
+            st.frames[parent].block_pending = false
+        }
+    }
+}
+
+priv fn push_item(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    list_frame: u64,
+    task: md.TaskState,
+) {
+    let index: u64 = st.frames[list_frame].item_count
+    let ordered: bool = st.frames[list_frame].ordered
+    let start: u64 = st.frames[list_frame].start
+    let loose: bool = st.frames[list_frame].loose
+    let parent_width: u64 = st.frames[list_frame].width
+    let parent_frame: u64 = st.frames[list_frame].parent_frame
+    if loose && st.frames[list_frame].list_emitted {
+        emit_blank_at_seq(mut st, mut alloc, parent_frame)
+    }
+    let bullet: str = if ordered { "${start + index}. " } else { "• " }
+    match task {
+        .Checked => bullet.push("[x] "),
+        .Unchecked => bullet.push("[ ] "),
+        .None => (),
+    }
+    let bullet_width: u64 = display_width(bullet)
+    let pad: str = std.text.repeat(" ", bullet_width)
+    let inner_width: u64 = if parent_width <= bullet_width { 1 } else { parent_width - bullet_width }
+    st.frames[list_frame].item_count = index + 1
+    let item_idx: u64 = st.frames.len()
+    st.frames.push(Frame {
+        kind: .Item,
+        join_blank: loose,
+        width: inner_width,
+        parent_frame,
+        bullet,
+        pad,
+        item_line: 0,
+        list_frame,
+    })
+    st.sequence_owner = item_idx
+}
+
+priv fn open_item_first(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    kind: md.ListKind,
+    fit: md.Fit,
+    task: md.TaskState,
+) {
+    let cur: u64 = st.sequence_owner
+    st.frames[cur].block_pending = true
+    let parent_width: u64 = st.frames[cur].width
+    let ordered: bool = kind is .Ordered { .. }
+    let start: u64 = if kind is .Ordered { start: s } { s } else { 0 }
+    let loose: bool = fit is .Loose
+    let list_frame: u64 = st.frames.len()
+    st.frames.push(Frame {
+        kind: .List,
+        width: parent_width,
+        parent_frame: cur,
+        loose,
+        ordered,
+        start,
+        item_count: 0,
+        list_emitted: false,
+    })
+    push_item(mut st, mut alloc, list_frame, task)
+}
+
+priv fn open_item_next(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    task: md.TaskState,
+) {
+    let top: u64 = st.frames.len() - 1
+    if st.frames[top].kind is .Item {
+        close_item(mut st, mut alloc)
+    }
+    let list_top: u64 = st.frames.len() - 1
+    if st.frames[list_top].kind is .List {
+        push_item(mut st, mut alloc, list_top, task)
+    }
+}
+
+priv fn close_item(mut st: RenderState, mut alloc: StyleAlloc) {
+    let top: u64 = st.frames.len() - 1
+    if st.frames[top].kind is .Item {
+        if st.frames[top].item_line == 0 {
+            emit_blank_through_owner(mut st, mut alloc, top)
+        }
+        let parent: u64 = st.frames[top].parent_frame
+        let _ = pop_state_frame(mut st)
+        st.sequence_owner = parent
+    }
+}
+
+priv fn close_list(mut st: RenderState) {
+    let top: u64 = st.frames.len() - 1
+    if st.frames[top].kind is .List {
+        let parent: u64 = st.frames[top].parent_frame
+        let _ = pop_state_frame(mut st)
+        st.sequence_owner = parent
+        if st.frames[parent].block_pending {
+            st.frames[parent].block_pending = false
+        }
+    }
+}
+
+priv fn handle_heading(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    mut inlines: md.Inlines,
+    data: [u8],
+    level: u64,
+    text: md.Span,
+) {
+    let owner: u64 = st.sequence_owner
+    st.frames[owner].block_pending = true
+    let width: u64 = st.frames[owner].width
+    let base: Style = if level == 1 {
+        alloc.fresh(Style { bold: true, underline: true, fg: .Some(THEME.heading) })
+    } else if level == 2 {
+        alloc.fresh(Style { bold: true, fg: .Some(THEME.heading) })
+    } else {
+        alloc.fresh(Style { bold: true })
+    }
+    let inline_spans: Vec<Span> = parse_inline_spans(mut inlines, text.slice(data), base, mut alloc)
+    let spans: Vec<Span> = if level >= 3 {
+        let prefix_text: str = "${std.text.repeat("#", level)} "
+        let prefix_style: Style = alloc.fresh(base)
+        prefix_style.dim = true
+        let all: Vec<Span> = [Span { text: prefix_text, style: prefix_style }]
+        for span in move inline_spans {
+            all.push(span)
+        }
+        all
+    } else {
+        inline_spans
+    }
+    let wrapped: Vec<Vec<Span>> = wrap_spans(spans.view_of(), width)
+    if wrapped.len() == 0 {
+        cancel_pending_if_any(mut st, owner)
+        return
+    }
+    for line in move wrapped {
+        let has_text: bool = spans_have_text(line.view_of())
+        deliver(mut st, mut alloc, st.sequence_owner, true, [], line, has_text)
+    }
+    cancel_pending_if_any(mut st, owner)
+}
+
+priv fn handle_para(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    mut inlines: md.Inlines,
+    data: [u8],
+    text: md.Span,
+) {
+    let owner: u64 = st.sequence_owner
+    st.frames[owner].block_pending = true
+    let width: u64 = st.frames[owner].width
+    let base: Style = alloc.fresh(Style {})
+    let spans: Vec<Span> = parse_inline_spans(mut inlines, text.slice(data), base, mut alloc)
+    let wrapped: Vec<Vec<Span>> = wrap_spans(spans.view_of(), width)
+    if wrapped.len() == 0 {
+        cancel_pending_if_any(mut st, owner)
+        return
+    }
+    for line in move wrapped {
+        let has_text: bool = spans_have_text(line.view_of())
+        deliver(mut st, mut alloc, owner, true, [], line, has_text)
+    }
+    cancel_pending_if_any(mut st, owner)
+}
+
+priv fn code_line(raw: str, width: u64, mut alloc: StyleAlloc) -> Vec<Span> {
+    let indent_style: Style = alloc.fresh(Style {})
+    let code_style: Style = alloc.fresh(Style { fg: .Some(THEME.code_block) })
+    let max_width: u64 = if width <= 2 { 1 } else { width - 2 }
+    let shown: str = truncate_to_width(sanitize_text(raw), max_width, "…")
+    let spans: Vec<Span> = [
+        Span { text: "  ", style: indent_style },
+        Span { text: shown, style: code_style },
+    ]
+    spans
+}
+
+priv fn handle_code(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    data: [u8],
+    text: md.Span,
+) {
+    let owner: u64 = st.sequence_owner
+    st.frames[owner].block_pending = true
+    let width: u64 = st.frames[owner].width
+    let raw: str = std.text.from_utf8_lossy(text.slice(data))
+    let bytes: [u8] = raw
+    let total: u64 = raw.len()
+    let body_len: u64 = if total > 0 && raw.byte(total - 1) == 10 { total - 1 } else { total }
+    let at: u64 = 0
+    loop {
+        let nl: u64 = std.bytes.find_byte(bytes, at, body_len, 10)
+        let end: u64 = if nl < body_len { nl } else { body_len }
+        let raw_line: str = std.text.from_utf8_lossy(bytes[at..end])
+        let spans: Vec<Span> = code_line(raw_line, width, mut alloc)
+        emit_seq_line(mut st, mut alloc, spans)
+        if nl >= body_len {
+            break
+        }
+        at = nl + 1
+    }
+    cancel_pending_if_any(mut st, owner)
+}
+
+priv fn handle_html(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    data: [u8],
+    text: md.Span,
+) {
+    let owner: u64 = st.sequence_owner
+    st.frames[owner].block_pending = true
+    let width: u64 = st.frames[owner].width
+    let raw: str = std.text.from_utf8_lossy(text.slice(data))
+    let bytes: [u8] = raw
+    let trailing_newlines: u64 = 0
+    while trailing_newlines < raw.len() && raw.byte(raw.len() - 1 - trailing_newlines) == 10 {
+        trailing_newlines += 1
+    }
+    let content_len: u64 = raw.len() - trailing_newlines
+    let at: u64 = 0
+    loop {
+        let nl: u64 = std.bytes.find_byte(bytes, at, content_len, 10)
+        let end: u64 = if nl < content_len { nl } else { content_len }
+        let raw_line: str = std.text.from_utf8_lossy(bytes[at..end])
+        let style: Style = alloc.fresh(Style { dim: true })
+        let shown: str = truncate_to_width(sanitize_text(raw_line), width, "…")
+        let spans: Vec<Span> = [Span { text: shown, style }]
+        emit_seq_line(mut st, mut alloc, spans)
+        if nl >= content_len {
+            break
+        }
+        at = nl + 1
+    }
+    cancel_pending_if_any(mut st, owner)
+}
+
+priv fn handle_rule(mut st: RenderState, mut alloc: StyleAlloc) {
+    let owner: u64 = st.sequence_owner
+    st.frames[owner].block_pending = true
+    let width: u64 = st.frames[owner].width
+    let style: Style = alloc.fresh(Style { fg: .Some(THEME.border) })
+    let spans: Vec<Span> = [Span { text: std.text.repeat("─", width), style }]
+    emit_seq_line(mut st, mut alloc, spans)
+    cancel_pending_if_any(mut st, owner)
+}
+
+priv fn handle_table(
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+    mut inlines: md.Inlines,
+    data: [u8],
+    columns: [md.TableColumn],
+    text: md.Span,
+    layout: md.TableLayout,
+) {
+    let owner: u64 = st.sequence_owner
+    st.frames[owner].block_pending = true
+    let width: u64 = st.frames[owner].width
+    let wrap: bool = st.wrap_tables
+    render_table(
+        mut st,
+        mut alloc,
+        mut inlines,
+        data,
+        columns,
+        text,
+        layout,
+        width,
+        wrap,
+    )
+    cancel_pending_if_any(mut st, owner)
+}
+
+priv fn handle_batch(
+    batch: md.Batch,
+    mut inlines: md.Inlines,
+    mut st: RenderState,
+    mut alloc: StyleAlloc,
+) {
+    for i in 0..batch.events.len {
+        let ev: md.Block = batch.events[i]
+        match ev {
+            .Quote { count } => {
+                for _k in 0..count {
+                    open_quote(mut st, mut alloc)
+                }
+            },
+            .EndQuote { count } => {
+                for _k in 0..count {
+                    close_quote(mut st)
+                }
+            },
+            .Item { kind, position, task } => {
+                match position {
+                    .First { fit } => open_item_first(mut st, mut alloc, kind, fit, task),
+                    .Next => open_item_next(mut st, mut alloc, task),
+                }
+            },
+            .EndItem => close_item(mut st, mut alloc),
+            .EndList { kind: _, count } => {
+                for _k in 0..count {
+                    let top: u64 = st.frames.len() - 1
+                    if st.frames[top].kind is .Item {
+                        close_item(mut st, mut alloc)
+                    }
+                    let top2: u64 = st.frames.len() - 1
+                    if st.frames[top2].kind is .List {
+                        close_list(mut st)
+                    }
+                }
+            },
+            .Heading { level, text } => {
+                handle_heading(mut st, mut alloc, mut inlines, batch.text, level, text)
+            },
+            .Para { text, .. } => {
+                handle_para(mut st, mut alloc, mut inlines, batch.text, text)
+            },
+            .Rule => handle_rule(mut st, mut alloc),
+            .Code { text, .. } => handle_code(mut st, mut alloc, batch.text, text),
+            .Raw { text } => handle_html(mut st, mut alloc, batch.text, text),
+            .Table { text, layout } => {
+                handle_table(mut st, mut alloc, mut inlines, batch.text, batch.columns, text, layout)
+            },
+        }
+    }
+}
+
+/// Render a Markdown source string to wrapped lines at `width` columns.
+pub fn render_document(
+    source: str,
+    width: u64,
+    opts: RenderOptions = RenderOptions {},
+) -> RenderedDocument {
+    let w: u64 = if width < 1 {
+        1
+    } else if width > MAX_RENDER_WIDTH {
+        MAX_RENDER_WIDTH
+    } else {
+        width
+    }
+    let st: RenderState = RenderState.new(w, opts.wrap_tables)
+    let alloc: StyleAlloc = StyleAlloc.new()
+    md.parse_events(source, .Gfm, |batch, mut inlines| {
+        handle_batch(batch, mut inlines, mut st, mut alloc)
+    })
+    let lines: Vec<Line> = Vec.with_capacity(st.lines.len())
+    for line in move st.lines {
+        if display_width(line.plain) > w {
+            let spans: Vec<Span> = truncate_spans_to_width(line.spans.view_of(), w)
+            lines.push(mk_line(spans))
+        } else {
+            lines.push(move line)
+        }
+    }
+    RenderedDocument { lines, block_starts: move st.block_starts }
+}
+
+/// Render a Markdown source string to wrapped lines, discarding block starts.
+pub fn render_blocks(
+    source: str,
+    width: u64,
+    opts: RenderOptions = RenderOptions {},
+) -> Vec<Line> {
+    let doc: RenderedDocument = render_document(source, width, opts)
+    doc.lines
+}

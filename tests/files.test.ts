@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { completePath, displayPath, expandTilde, listDir } from "../src/pager/files";
+import { completePath, displayPath, expandTilde, listDir, loadFile } from "../src/pager/files";
 
 const dir = mkdtempSync(join(tmpdir(), "mdview-files-"));
 for (const f of ["beta.md", "alpha.md", "alphabet.markdown", "notes.txt", ".hidden.md"]) {
@@ -14,6 +14,15 @@ writeFileSync(join(dir, "zdocs", "guide.md"), "# g\n");
 symlinkSync(join(dir, "zdocs"), join(dir, "linked"));
 symlinkSync(join(dir, "missing"), join(dir, "dangling.md"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+describe("loadFile", () => {
+  test("a byte order mark does not hide a heading on the first line", () => {
+    writeFileSync(join(dir, "zdocs", "bom.md"), "\uFEFF# Title\n");
+    const loaded = loadFile(join(dir, "zdocs", "bom.md"));
+    if ("error" in loaded) throw new Error(loaded.error);
+    expect(loaded.tokens[0]).toMatchObject({ type: "heading", text: "Title" });
+  });
+});
 
 describe("listDir", () => {
   test("folders first, then markdown files, each sorted; others and dotfiles skipped", () => {

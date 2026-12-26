@@ -1,12 +1,13 @@
-# Release: push a tag v<x.y.z> (matching package.json "version") to build all
-# platform binaries, package them (scripts/package-binaries.sh), and create a
-# DRAFT GitHub release with the tar.gz archives + SHA256SUMS.txt attached.
+# Release: push a tag v<x.y.z> (matching package.json "version" and VERSION
+# in app/cli.blood) to build all platform binaries, package them
+# (scripts/package-binaries.sh), and create a DRAFT GitHub release with the
+# tar.gz archives + SHA256SUMS.txt attached.
 #
-# Flow: bump "version" in package.json -> commit -> git tag v<x.y.z> ->
-# git push origin v<x.y.z>. The first step hard-fails on tag/version
-# mismatch. When the draft appears under Releases, write the notes and click
-# "Publish release" (publishing does not re-trigger this workflow — the tag
-# already exists).
+# Flow: bump "version" in package.json and VERSION in app/cli.blood (and its
+# test) -> commit -> git tag v<x.y.z> -> git push origin v<x.y.z>. The first
+# step hard-fails on tag/version mismatch. When the draft appears under Releases, write the
+# notes and click "Publish release" (publishing does not re-trigger this
+# workflow — the tag already exists).
 #
 # The repo uses immutable releases: assets can only be attached while the
 # release is still a draft, and a published release's tag can never be
@@ -29,29 +30,26 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - name: Verify tag matches package.json version
+      - name: Verify tag matches the version of both programs
         run: |
-          pkg="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' package.json | head -1)"
-          tag="${GITHUB_REF_NAME#v}"
-          if [ "$pkg" != "$tag" ]; then
-            echo "tag (v$tag) does not match package.json version ($pkg)" >&2
+          pkg="v$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' package.json | head -1)"
+          blood="$(sed -n 's/^pub const VERSION: str = "\(v[^"]*\)"$/\1/p' app/cli.blood)"
+          if [ "$pkg" != "$GITHUB_REF_NAME" ] || [ "$blood" != "$GITHUB_REF_NAME" ]; then
+            echo "tag ($GITHUB_REF_NAME) does not match package.json ($pkg) and app/cli.blood ($blood)" >&2
             exit 1
           fi
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Cross-compile all platform binaries
+      - name: Check, test and build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           target: export
-          build-args: |
-            VERSION=${{ github.ref_name }}
           outputs: type=local,dest=./out
 
-      - name: Smoke test linux-x64 binary
-        run: |
-          ./out/linux-x64/mdview --version | grep -F "${{ github.ref_name }}"
+      - name: Smoke test
+        run: ./out/linux-x64/mdview demo.md > /dev/null
 
       - name: Package release assets
         run: bash scripts/package-binaries.sh "$GITHUB_REF_NAME"

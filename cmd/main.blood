@@ -1,0 +1,12 @@
+namespace mdview
+
+pub fn main() -> u8 {
+    provide {
+        mdview.term.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+    } {
+        mdview.app.run()
+    }
+}

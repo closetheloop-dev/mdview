@@ -1,0 +1,258 @@
+namespace mdview.app
+
+priv fn test_line(text: str) -> Line {
+    mk_line([Span { text: text.clone(), style: Style {} }])
+}
+
+priv fn assert_matches(actual: Vec<Match>, expected: [Match]) {
+    assert actual.len() == expected.len()
+    for i in 0..expected.len() {
+        assert actual[i].line == expected[i].line
+        assert actual[i].start == expected[i].start
+        assert actual[i].end == expected[i].end
+    }
+}
+
+test "findMatches: multiple matches on one line" {
+    let m: Vec<Match> = find_matches([test_line("foo bar foo")], "foo")
+    assert_matches(m, [
+        Match { line: 0, start: 0, end: 3 },
+        Match { line: 0, start: 8, end: 11 },
+    ])
+}
+
+test "findMatches: case-insensitive for lowercase query" {
+    assert find_matches([test_line("Hello HELLO hello")], "hello").len() == 3
+}
+
+test "findMatches: smartcase uppercase in query makes it case-sensitive" {
+    assert find_matches([test_line("Hello hello")], "Hello").len() == 1
+}
+
+test "findMatches: smartcase non-ASCII uppercase also triggers case sensitivity" {
+    assert find_matches([test_line("Éclair éclair")], "Éclair").len() == 1
+    assert find_matches([test_line("Москва москва")], "Москва").len() == 1
+}
+
+test "findMatches: smartcase Unicode titlecase query is case-sensitive" {
+    let m: Vec<Match> = find_matches([test_line("ǅ ǆ")], "ǅ")
+    assert_matches(m, [Match { line: 0, start: 0, end: 2 }])
+}
+
+test "findMatches: smartcase accented lowercase query stays case-insensitive" {
+    assert find_matches([test_line("Café CAFÉ café")], "café").len() == 3
+}
+
+test "findMatches: case folding that expands text preserves original-string offsets" {
+    let m: Vec<Match> = find_matches([test_line("İx")], "x")
+    assert_matches(m, [Match { line: 0, start: 2, end: 3 }])
+}
+
+test "findMatches: case-insensitive search handles expanding Unicode case folds" {
+    let m: Vec<Match> = find_matches([test_line("İstanbul")], "i")
+    assert_matches(m, [Match { line: 0, start: 0, end: 2 }])
+}
+
+test "findMatches: case-insensitive search handles contextual Greek sigma folding" {
+    let m: Vec<Match> = find_matches([test_line("ΟΣ")], "ος")
+    assert_matches(m, [Match { line: 0, start: 0, end: 4 }])
+}
+
+test "findMatches: case-insensitive search handles full Unicode expansion folds" {
+    let m: Vec<Match> = find_matches([test_line("Straße oﬃce")], "strasse office")
+    assert_matches(m, [Match { line: 0, start: 0, end: 14 }])
+}
+
+test "findMatches: case-insensitive search does not apply non-case compatibility mappings" {
+    assert find_matches([test_line("x\u{a0}y")], " ").len() == 0
+    assert find_matches([test_line("²")], "2").len() == 0
+}
+
+test "findMatches: case-insensitive search handles decomposing full case folds" {
+    let m: Vec<Match> = find_matches([test_line("ǰ")], "j\u{30c}")
+    assert_matches(m, [Match { line: 0, start: 0, end: 2 }])
+}
+
+test "findMatches: case-insensitive search handles common folds that lowercase omits" {
+    let m: Vec<Match> = find_matches([test_line("ſ ϐ ϑ")], "s β θ")
+    assert_matches(m, [Match { line: 0, start: 0, end: 8 }])
+}
+
+test "findMatches: fold expansions produce one logical match per original range" {
+    let single_s: Vec<Match> = find_matches([test_line("ß")], "s")
+    assert_matches(single_s, [Match { line: 0, start: 0, end: 2 }])
+    let ligature: Vec<Match> = find_matches([test_line("ﬃ")], "f")
+    assert_matches(ligature, [Match { line: 0, start: 0, end: 3 }])
+}
+
+test "findMatches: across lines, ordered" {
+    let lines: Vec<Line> = [test_line("a x"), test_line("no"), test_line("x a")]
+    let m: Vec<Match> = find_matches(lines, "a")
+    assert_matches(m, [
+        Match { line: 0, start: 0, end: 1 },
+        Match { line: 2, start: 2, end: 3 },
+    ])
+}
+
+test "findMatches: empty query matches nothing" {
+    assert find_matches([test_line("abc")], "").len() == 0
+}
+
+priv fn test_match_at(line: u64) -> Match {
+    Match { line, start: 0, end: 1 }
+}
+
+test "pickInitialMatch: forward picks first match at/below the top line" {
+    let ms: Vec<Match> = [test_match_at(2), test_match_at(5), test_match_at(9)]
+    assert pick_initial_match(ms, 4, .Forward) == 1
+    assert pick_initial_match(ms, 5, .Forward) == 1
+}
+
+test "pickInitialMatch: forward wraps to the first match when all are above" {
+    let ms: Vec<Match> = [test_match_at(2), test_match_at(5), test_match_at(9)]
+    assert pick_initial_match(ms, 10, .Forward) == 0
+}
+
+test "pickInitialMatch: backward picks last match at/above the top line" {
+    let ms: Vec<Match> = [test_match_at(2), test_match_at(5), test_match_at(9)]
+    assert pick_initial_match(ms, 7, .Backward) == 1
+    assert pick_initial_match(ms, 5, .Backward) == 1
+}
+
+test "pickInitialMatch: backward wraps to the last match when all are below" {
+    let ms: Vec<Match> = [test_match_at(2), test_match_at(5), test_match_at(9)]
+    assert pick_initial_match(ms, 1, .Backward) == 2
+}
+
+priv fn assert_some_text(value: Option<str>, want: str) {
+    match value {
+        .Some(text) => assert text == want,
+        .None => assert false,
+    }
+}
+
+priv fn assert_none_text(value: Option<str>) {
+    match value {
+        .Some(_) => assert false,
+        .None => (),
+    }
+}
+
+test "SearchHistory: up recalls newest first, then older, and sticks at oldest" {
+    let h: SearchHistory = SearchHistory.new()
+    h.push("first")
+    h.push("second")
+    assert_some_text(h.back(""), "second")
+    assert_some_text(h.back(""), "first")
+    assert_some_text(h.back(""), "first")
+}
+
+test "SearchHistory: down returns toward newest and then restores the draft" {
+    let h: SearchHistory = SearchHistory.new()
+    h.push("first")
+    h.push("second")
+    assert_some_text(h.back("draft"), "second")
+    assert_some_text(h.back("draft"), "first")
+    assert_some_text(h.forward(), "second")
+    assert_some_text(h.forward(), "draft")
+    assert_none_text(h.forward())
+}
+
+test "SearchHistory: down without browsing is a no-op" {
+    let h: SearchHistory = SearchHistory.new()
+    h.push("x")
+    assert_none_text(h.forward())
+}
+
+test "SearchHistory: up with empty history is a no-op" {
+    let h: SearchHistory = SearchHistory.new()
+    assert_none_text(h.back("typed"))
+}
+
+test "SearchHistory: typing exits browsing; draft of next browse is the edited text" {
+    let h: SearchHistory = SearchHistory.new()
+    h.push("first")
+    assert_some_text(h.back(""), "first")
+    h.touch()
+    assert_none_text(h.forward())
+    assert_some_text(h.back("first-edited"), "first")
+    assert_some_text(h.forward(), "first-edited")
+}
+
+test "SearchHistory: consecutive duplicates and empty queries are not recorded" {
+    let h: SearchHistory = SearchHistory.new()
+    h.push("same")
+    h.push("same")
+    h.push("")
+    assert_some_text(h.back(""), "same")
+    assert_some_text(h.back(""), "same")
+}
+
+priv fn span_texts(spans: [Span]) -> Vec<str> {
+    let out: Vec<str> = []
+    for span in spans {
+        out.push(span.text.clone())
+    }
+    out
+}
+
+priv fn assert_texts(spans: [Span], expected: [str]) {
+    assert spans.len() == expected.len()
+    for i in 0..expected.len() {
+        assert spans[i].text == expected[i]
+    }
+}
+
+test "applyHighlights: splits a single span, only the match inverted" {
+    let spans: Vec<Span> = apply_highlights(test_line("say hello now"), [
+        HighlightRange { start: 4, end: 9, current: true },
+    ])
+    assert_texts(spans.view_of(), ["say ", "hello", " now"])
+    assert !spans[0].style.inverse
+    assert spans[1].style.inverse
+    assert spans[1].style.bold
+    assert !spans[2].style.inverse
+}
+
+test "applyHighlights: match spanning two spans highlights both parts" {
+    let l: Line = mk_line([
+        Span { text: "abcd", style: Style { bold: true } },
+        Span { text: "efgh", style: Style {} },
+    ])
+    let spans: Vec<Span> = apply_highlights(l, [
+        HighlightRange { start: 2, end: 6, current: false },
+    ])
+    assert_texts(spans.view_of(), ["ab", "cd", "ef", "gh"])
+    assert spans[1].style.inverse
+    assert spans[1].style.bold
+    assert spans[2].style.inverse
+    assert !spans[2].style.bold
+    assert !spans[3].style.inverse
+}
+
+test "applyHighlights: non-current match is dim, current is bold" {
+    let spans: Vec<Span> = apply_highlights(test_line("aXbXc"), [
+        HighlightRange { start: 1, end: 2, current: false },
+        HighlightRange { start: 3, end: 4, current: true },
+    ])
+    let hits: Vec<Span> = []
+    for span in spans {
+        if span.style.inverse {
+            hits.push(span.clone())
+        }
+    }
+    assert hits.len() == 2
+    assert hits[0].style.dim
+    assert !hits[0].style.bold
+    assert hits[1].style.bold
+    assert !hits[1].style.dim
+    assert span_texts(spans.view_of()).len() == 5
+}
+
+test "applyHighlights: no ranges returns original spans" {
+    let l: Line = test_line("abc")
+    let spans: Vec<Span> = apply_highlights(l, [])
+    assert spans.len() == 1
+    assert spans[0].text == "abc"
+    assert spans[0].style.id == l.spans[0].style.id
+}

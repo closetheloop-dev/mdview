@@ -1,0 +1,54 @@
+namespace mdview.app
+
+test "Tab search state: autoreload restores a valid current match after matches reappear" {
+    let tab: Tab = Tab.new(TabInput {
+        abs_path: "/t/test.md",
+        real_path: "/t/test.md",
+        name: "test.md",
+        source: "match",
+    })
+    tab.layout(80, 20, false)
+    tab.layout(80, 20, false)
+    assert tab.commit_search("match", 1).is_none()
+    assert tab.current == 0
+
+    tab.set_document("absent")
+    assert tab.current == -1
+    tab.set_document("match")
+
+    assert tab.current == 0
+}
+
+test "Tab highlights: binary search finds matches on a line and around it" {
+    let tab: Tab = Tab.new(TabInput {
+        abs_path: "/t/test.md",
+        real_path: "/t/test.md",
+        name: "test.md",
+        source: "",
+    })
+    tab.query = "x"
+    tab.current = 2
+    tab.matches = [
+        Match { line: 0, start: 0, end: 1 },
+        Match { line: 1, start: 1, end: 2 },
+        Match { line: 1, start: 4, end: 5 },
+        Match { line: 3, start: 2, end: 3 },
+    ]
+    let first: Vec<HighlightRange> = tab.highlights(0)
+    assert first.len() == 1 && !first[0].current
+    let middle: Vec<HighlightRange> = tab.highlights(1)
+    assert middle.len() == 2
+    assert middle[0].start == 1 && middle[0].end == 2 && !middle[0].current
+    assert middle[1].start == 4 && middle[1].end == 5 && middle[1].current
+    assert tab.highlights(2).len() == 0
+    let last: Vec<HighlightRange> = tab.highlights(3)
+    assert last.len() == 1 && last[0].start == 2 && !last[0].current
+    assert tab.highlights(4).len() == 0
+
+    tab.selected_link = .Some(LinkRef { line: 1, start: 0, end: 1, href: "a.md" })
+    let with_link: Vec<HighlightRange> = tab.highlights(1)
+    assert with_link.len() == 3 && with_link[2].current
+
+    tab.query = ""
+    assert tab.highlights(1).len() == 1
+}

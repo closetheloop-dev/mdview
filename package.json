@@ -1,6 +1,6 @@
 {
   "name": "mdview",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Terminal markdown pager, compiled to a self-contained binary with Bun",
   "type": "module",
   "scripts": {
@@ -17,7 +17,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.3",
-    "@types/bun": "1.3.14",
+    "@types/bun": "1.5.0",
     "typescript": "6.0.3"
   }
 }

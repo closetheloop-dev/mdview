@@ -1,0 +1,29 @@
+namespace mdview.app
+
+pub struct Line {
+    pub spans: Vec<Span>
+    /// Concatenation of span texts; used for search and no-color output.
+    pub plain: str
+}
+
+pub struct RenderedDocument {
+    pub lines: Vec<Line>
+    /// Index into `lines` of the first line of each rendered top-level block,
+    /// in document order. Lets the pager keep its place across re-renders that
+    /// change block heights.
+    pub block_starts: Vec<u64>
+}
+
+priv fn mk_line(move spans: Vec<Span>) -> Line {
+    let total: u64 = 0
+    for span in spans {
+        total += span.text.len()
+    }
+    let plain: str = std.text.with_capacity(total)
+    for span in spans {
+        plain.push(span.text)
+    }
+    Line { spans, plain }
+}
+
+pub const BLANK_LINE: Line = Line { spans: [], plain: "" }

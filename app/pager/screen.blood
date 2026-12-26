@@ -1,0 +1,20 @@
+namespace mdview.app
+
+/// Build one full-frame repaint: home cursor, each row with clear-to-EOL,
+/// rows joined by CRLF, as one byte sequence.
+pub fn paint_frame(rows: [str]) -> std.bytes.Bytes {
+    let total: u64 = 3
+    for row in rows {
+        total += row.len() + 3 + 2
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_str("\x1b[H")
+    for i in 0..rows.len() {
+        if i > 0 {
+            out.push_str("\r\n")
+        }
+        out.push_str(rows[i])
+        out.push_str("\x1b[K")
+    }
+    out
+}

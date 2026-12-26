@@ -1,0 +1,18 @@
+namespace mdview.app
+
+test "mkLine: plain is the concatenation of span texts" {
+    let spans: Vec<Span> = [
+        Span { text: "ab", style: Style { bold: true } },
+        Span { text: "cd", style: Style {} },
+    ]
+    let line: Line = mk_line(spans)
+    assert line.plain == "abcd"
+    assert line.spans.len() == 2
+    assert line.spans[0].text == "ab"
+    assert line.spans[1].text == "cd"
+}
+
+test "BLANK_LINE: has no spans and empty plain" {
+    assert BLANK_LINE.spans.len() == 0
+    assert BLANK_LINE.plain == ""
+}

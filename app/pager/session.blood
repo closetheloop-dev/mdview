@@ -1,0 +1,399 @@
+namespace mdview.app
+
+priv const FILE_DEBOUNCE_NS: u64 = 50_000_000
+priv const POLL_INTERVAL_NS: u64 = 2_000_000_000
+priv const ESC_TIMEOUT_NS: u64 = 50_000_000
+
+priv fn format_list_error(err: std.sys.IoError) -> str {
+    let path: str = err.path
+    let op: str = "scandir '${path}'"
+    match err.kind {
+        .NotFound => "ENOENT: no such file or directory, ${op}",
+        .Denied => "EACCES: permission denied, ${op}",
+        .IsDir => "EISDIR: illegal operation on a directory, ${op}",
+        .NotDir => "ENOTDIR: not a directory, ${op}",
+        .Invalid => "EINVAL: invalid argument, ${op}",
+        _ => err.kind.message(),
+    }
+}
+
+priv fn open_picker_runtime(
+    mut p: Pager,
+    dir: str,
+    select: str,
+) needs { std.sys.Fs } {
+    let entries: Vec<DirEntry> = try {
+        list_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let formatted: str = format_list_error(std.sys.io(kind, path))
+            p.set_message("cannot list ${display_path(dir)}: ${formatted}")
+            return
+        },
+    }
+    let disp: str = display_path(dir)
+    p.set_picker(dir, disp, move entries, select)
+}
+
+priv fn open_file_runtime(
+    mut p: Pager,
+    mut term: mdview.term.Terminal,
+    path: str,
+    name: Option<str>,
+) -> Option<str> needs { std.sys.Fs, mdview.term.TerminalHost } {
+    let abs: str = lexical_resolve("", path)
+    let real: str = real_path(abs)
+    for i in 0..p.tabs.len() {
+        if p.tabs[i].real_path == real {
+            p.active = i
+            return .None
+        }
+    }
+    let label: str = if name is .Some(given) {
+        given.clone()
+    } else {
+        display_path(abs)
+    }
+    let loaded: LoadResult = load_file(abs)
+    let source: str = match loaded {
+        .Ok { source } => source,
+        .Err { error } => return .Some("cannot open ${label}: ${error}"),
+    }
+    let tab: Tab = Tab.new(TabInput {
+        abs_path: abs,
+        real_path: real.clone(),
+        name: label.clone(),
+        source,
+    })
+    let dir: str = posix_dirname(real)
+    let base: str = posix_basename(real)
+    match term.watch(dir, base) {
+        .Some(id) => {
+            tab.watch_id = .Some(id)
+            tab.watch_poll_only = false
+        },
+        .None => {
+            tab.watch_id = .None
+            tab.watch_poll_only = true
+            tab.watch_poll_deadline_ns = std.perf.now_ns() + POLL_INTERVAL_NS
+        },
+    }
+    let at: u64 = if p.tabs.len() == 0 { 0 } else { p.active + 1 }
+    try {
+        p.tabs.insert(at, tab)?
+    } catch {
+        std.NotFound { .. } => return .Some("cannot open ${label}: too many tabs"),
+    }
+    p.active = at
+    .None
+}
+
+priv fn open_initial(
+    mut p: Pager,
+    mut term: mdview.term.Terminal,
+    paths: [str],
+) -> Vec<str> needs { std.sys.Fs, mdview.term.TerminalHost } {
+    let errors: Vec<str> = []
+    for path in paths {
+        let err: Option<str> = open_file_runtime(mut p, mut term, path, .Some(path.clone()))
+        if err is .Some(message) {
+            errors.push(message)
+        }
+    }
+    p.active = 0
+    errors
+}
+
+priv fn flush_unwatches(
+    mut p: Pager,
+    mut term: mdview.term.Terminal,
+) needs { mdview.term.TerminalHost } {
+    let ids: Vec<u64> = std.mem.take(mut p.pending_unwatch)
+    for id in move ids {
+        term.unwatch(id)
+    }
+}
+
+priv fn perform_action(
+    mut p: Pager,
+    mut term: mdview.term.Terminal,
+    action: PagerAction,
+) -> bool needs { std.sys.Fs, std.sys.Env, mdview.term.TerminalHost } {
+    match action {
+        .None => false,
+        .Quit => true,
+        .SetMouse { on } => {
+            term.set_mouse(on)
+            false
+        },
+        .OpenFile { path } => {
+            if open_file_runtime(mut p, mut term, path, .None) is .Some(err) {
+                p.set_message(err)
+            }
+            false
+        },
+        .OpenLink { href, from_file } => {
+            match resolve_link(href, from_file) {
+                .Some(target) => {
+                    if open_file_runtime(mut p, mut term, target, .None) is .Some(err) {
+                        p.set_message(err)
+                    }
+                },
+                .None => p.set_message("Not a local markdown file: ${href}"),
+            }
+            false
+        },
+        .OpenPicker { dir, select } => {
+            open_picker_runtime(mut p, dir, select)
+            false
+        },
+        .SubmitOpenInput { input, base_dir } => {
+            let expanded: str = expand_tilde(input)
+            let target: str = lexical_resolve(base_dir, expanded)
+            if is_directory(target) {
+                open_picker_runtime(mut p, target, "")
+            } else if open_file_runtime(mut p, mut term, target, .None) is .Some(err) {
+                p.set_message(err)
+            }
+            false
+        },
+        .CompleteOpenInput { input, base_dir } => {
+            let completion: Completion = complete_path(input, base_dir)
+            p.complete_input(completion.completed, move completion.candidates)
+            false
+        },
+    }
+}
+
+priv fn handle_raw_keys(
+    mut p: Pager,
+    mut term: mdview.term.Terminal,
+    move keys: Vec<Key>,
+) -> bool needs { std.sys.Fs, std.sys.Env, mdview.term.TerminalHost } {
+    for key in move keys {
+        let action: PagerAction = p.handle_key(key)
+        let quit: bool = perform_action(mut p, mut term, action)
+        flush_unwatches(mut p, mut term)
+        if quit {
+            return true
+        }
+    }
+    false
+}
+
+priv fn earliest_deadline(due: u64, candidate: u64) -> u64 {
+    if candidate == 0 {
+        due
+    } else if due == 0 || candidate < due {
+        candidate
+    } else {
+        due
+    }
+}
+
+priv fn next_deadline(p: Pager, esc_deadline_ns: u64) -> u64 {
+    let due: u64 = esc_deadline_ns
+    for tab in p.tabs {
+        if tab.watch_pending {
+            due = earliest_deadline(due, tab.watch_deadline_ns)
+        }
+        if tab.watch_poll_only {
+            due = earliest_deadline(due, tab.watch_poll_deadline_ns)
+        }
+    }
+    due
+}
+
+priv fn reload_tab_if_due(mut p: Pager, index: u64, now: u64) -> bool needs { std.sys.Fs } {
+    if p.tabs[index].watch_poll_only {
+        let poll_due: u64 = p.tabs[index].watch_poll_deadline_ns
+        if poll_due != 0 && now >= poll_due {
+            p.tabs[index].watch_poll_deadline_ns = now + POLL_INTERVAL_NS
+            let target: str = p.tabs[index].real_path.clone()
+            let loaded: LoadResult = load_file(target)
+            if loaded is .Ok { source } {
+                if source != p.tabs[index].source {
+                    p.tabs[index].watch_pending = true
+                    p.tabs[index].watch_deadline_ns = now + FILE_DEBOUNCE_NS
+                }
+            }
+        }
+    }
+    if p.tabs[index].watch_pending {
+        let due: u64 = p.tabs[index].watch_deadline_ns
+        if due != 0 && now >= due {
+            p.tabs[index].watch_pending = false
+            p.tabs[index].watch_deadline_ns = 0
+            let target: str = p.tabs[index].real_path.clone()
+            let loaded: LoadResult = load_file(target)
+            if loaded is .Ok { source } {
+                if source != p.tabs[index].source {
+                    p.tabs[index].set_document(source)
+                    if index == p.active {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Poll the file of a watch that reports nothing more.
+priv fn poll_instead(
+    mut p: Pager,
+    mut term: mdview.term.Terminal,
+    id: u64,
+    now: u64,
+) needs { mdview.term.TerminalHost } {
+    for i in 0..p.tabs.len() {
+        if p.tabs[i].watch_id is .Some(wid) && wid == id {
+            p.tabs[i].watch_id = .None
+            p.tabs[i].watch_poll_only = true
+            p.tabs[i].watch_poll_deadline_ns = now + POLL_INTERVAL_NS
+        }
+    }
+    term.unwatch(id)
+}
+
+/// Run the interactive pager. Returns the process exit status.
+pub fn run_interactive(
+    paths: [str],
+    wrap_tables: bool,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    mdview.term.TerminalHost,
+} {
+    let p: Pager = Pager.new(wrap_tables)
+    let term: mdview.term.Terminal = mdview.term.Terminal.new()
+    let errors: Vec<str> = open_initial(mut p, mut term, paths)
+    if p.tab_count() == 0 {
+        for err in errors {
+            std.sys.Stdio.eprintln("mdview: ${err}")
+        }
+        return 1
+    }
+    if errors.len() > 0 {
+        let combined: str = ""
+        for i in 0..errors.len() {
+            if i > 0 {
+                combined.push("; ")
+            }
+            combined.push(errors[i])
+        }
+        p.set_message(combined)
+    }
+    if !term.enter() {
+        std.sys.Stdio.eprintln("mdview: cannot enter terminal")
+        return 1
+    }
+    term.set_mouse(p.mouse)
+    let sz: mdview.term.TermSize = term.size()
+    p.cols = sz.cols
+    p.rows = sz.rows
+    let first: std.bytes.Bytes = p.frame()
+    let _ = term.write(first.view_of())
+
+    let decoder: KeyDecoder = KeyDecoder.new()
+    let input_buf: [u8; 4096] = [0; 4096]
+    let esc_deadline: u64 = 0
+    let exit_code: u64 = 0
+    let quit_now: bool = false
+    while !quit_now {
+        let now: u64 = std.perf.now_ns()
+        let due: u64 = next_deadline(p, esc_deadline)
+        let timeout_ns: i64 = if due == 0 {
+            -1
+        } else if due > now {
+            (due - now).to_i64()
+        } else {
+            0
+        }
+        let ev: mdview.term.WaitEvents = term.wait(timeout_ns)
+        if ev.failed {
+            exit_code = 1
+            break
+        }
+        if ev.signal != 0 {
+            exit_code = 130
+            break
+        }
+        let has_input: bool = ev.input
+        let has_resize: bool = ev.resize
+        let changed: Vec<u64> = ev.changed
+        let lost: Vec<u64> = ev.lost // each is also in `changed`
+        let need_paint: bool = false
+        if has_input {
+            let got: mdview.term.InputRead = term.read_input(mut input_buf)
+            if got.eof {
+                exit_code = 0
+                break
+            }
+            if got.failed {
+                exit_code = 1
+                break
+            }
+            if got.count > 0 {
+                esc_deadline = 0
+                let chunk: [u8] = input_buf[0..got.count]
+                let keys: Vec<Key> = decoder.decode(chunk)
+                if handle_raw_keys(mut p, mut term, move keys) {
+                    exit_code = 0
+                    quit_now = true
+                    break
+                }
+                need_paint = true
+                if decoder.has_pending() {
+                    esc_deadline = std.perf.now_ns() + ESC_TIMEOUT_NS
+                }
+            }
+        }
+        if has_resize {
+            let next_size: mdview.term.TermSize = term.size()
+            p.cols = next_size.cols
+            p.rows = next_size.rows
+            need_paint = true
+        }
+        if changed.len() > 0 {
+            let stamp: u64 = std.perf.now_ns()
+            for id in move changed {
+                for i in 0..p.tabs.len() {
+                    if p.tabs[i].watch_id is .Some(wid) && wid == id {
+                        p.tabs[i].watch_pending = true
+                        p.tabs[i].watch_deadline_ns = stamp + FILE_DEBOUNCE_NS
+                    }
+                }
+            }
+            for id in move lost {
+                poll_instead(mut p, mut term, id, stamp)
+            }
+        }
+        let after: u64 = std.perf.now_ns()
+        if esc_deadline != 0 && after >= esc_deadline {
+            esc_deadline = 0
+            let flushed: Vec<Key> = decoder.flush()
+            if handle_raw_keys(mut p, mut term, move flushed) {
+                exit_code = 0
+                quit_now = true
+                break
+            }
+            need_paint = true
+        }
+        for i in 0..p.tabs.len() {
+            if reload_tab_if_due(mut p, i, after) {
+                need_paint = true
+            }
+        }
+        if need_paint && !quit_now {
+            let frame: std.bytes.Bytes = p.frame()
+            if !term.write(frame.view_of()) {
+                exit_code = 1
+                break
+            }
+        }
+    }
+    term.leave()
+    exit_code.to_u8()
+}

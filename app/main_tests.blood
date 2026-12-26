@@ -1,0 +1,26 @@
+namespace mdview.app
+
+test "parse_radix_width: accepts digit runs in the selected radix" {
+    assert parse_radix_width("0x20", 2, 16) is .Some(32)
+    assert parse_radix_width("0b101", 2, 2) is .Some(5)
+    assert parse_radix_width("0o17", 2, 8) is .Some(15)
+    assert parse_radix_width("0XFF", 2, 16) is .Some(255)
+}
+
+test "parse_radix_width: rejects empty or invalid digit runs" {
+    assert parse_radix_width("0x", 2, 16) is .None
+    assert parse_radix_width("0x2g", 2, 16) is .None
+    assert parse_radix_width("0b102", 2, 2) is .None
+}
+
+test "parse_radix_width: clamps large values to the render width limit" {
+    assert parse_radix_width("0xf423f", 2, 16) is .Some(999_999)
+    assert parse_radix_width("0xf4240", 2, 16) is .Some(MAX_RENDER_WIDTH)
+    assert parse_radix_width("0xffffffffffff", 2, 16) is .Some(MAX_RENDER_WIDTH)
+}
+
+test "render_document: clamps widths above the render width limit" {
+    let doc: RenderedDocument = render_document("---", 2_000_000)
+    assert doc.lines.len() == 1
+    assert display_width(doc.lines[0].plain) == MAX_RENDER_WIDTH
+}

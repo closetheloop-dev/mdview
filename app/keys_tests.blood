@@ -1,0 +1,238 @@
+namespace mdview.app
+
+priv fn decode_keys(input: [u8]) -> Vec<Key> {
+    let decoder: KeyDecoder = KeyDecoder.new()
+    let keys: Vec<Key> = decoder.decode(input)
+    let tail: Vec<Key> = decoder.flush()
+    for key in move tail {
+        keys.push(key)
+    }
+    keys
+}
+
+priv fn decode_text(text: str) -> Vec<Key> {
+    let input: [u8] = text
+    decode_keys(input)
+}
+
+priv fn key_names(keys: [Key]) -> Vec<KeyName> {
+    let names: Vec<KeyName> = []
+    for key in keys {
+        names.push(key.name)
+    }
+    names
+}
+
+test "decodeKeys: printable chars" {
+    let keys: Vec<Key> = decode_text("jq/")
+    assert keys.len() == 3
+    assert keys[0].name is .Char && keys[0].ch == "j"
+    assert keys[1].name is .Char && keys[1].ch == "q"
+    assert keys[2].name is .Char && keys[2].ch == "/"
+}
+
+test "decodeKeys: arrow keys" {
+    let keys: Vec<Key> = decode_text("\x1b[A\x1b[B")
+    assert keys.len() == 2
+    assert keys[0].name is .Up
+    assert keys[1].name is .Down
+}
+
+test "arrow key split across input chunks is decoded once complete" {
+    let decoder: KeyDecoder = KeyDecoder.new()
+    let first: [u8] = "\x1b"
+    let second: [u8] = "[A"
+    let k1: Vec<Key> = decoder.decode(first)
+    let k2: Vec<Key> = decoder.decode(second)
+    assert k1.len() == 0
+    assert k2.len() == 1
+    assert k2[0].name is .Up
+}
+
+test "UTF-8 character split across input chunks is decoded once complete" {
+    let decoder: KeyDecoder = KeyDecoder.new()
+    let whole: [u8] = "é"
+    assert whole.len == 2
+    let first: [u8] = whole[0..1]
+    let second: [u8] = whole[1..2]
+    let k1: Vec<Key> = decoder.decode(first)
+    let k2: Vec<Key> = decoder.decode(second)
+    assert k1.len() == 0
+    assert k2.len() == 1
+    assert k2[0].name is .Char && k2[0].ch == "é"
+}
+
+test "supplementary Unicode character is emitted as one key" {
+    let decoder: KeyDecoder = KeyDecoder.new()
+    let input: [u8] = "😀"
+    let keys: Vec<Key> = decoder.decode(input)
+    assert keys.len() == 1
+    assert keys[0].name is .Char && keys[0].ch == "😀"
+}
+
+test "CSI split mid-sequence is decoded once complete" {
+    let decoder: KeyDecoder = KeyDecoder.new()
+    let first: [u8] = "\x1b["
+    let second: [u8] = "5~q"
+    let k1: Vec<Key> = decoder.decode(first)
+    let k2: Vec<Key> = decoder.decode(second)
+    assert k1.len() == 0
+    assert k2.len() == 2
+    assert k2[0].name is .PageUp
+    assert k2[1].name is .Char && k2[1].ch == "q"
+}
+
+test "buffered lone escape flushes as an Escape key" {
+    let decoder: KeyDecoder = KeyDecoder.new()
+    let input: [u8] = "\x1b"
+    assert decoder.decode(input).len() == 0
+    assert decoder.has_pending()
+    let flushed: Vec<Key> = decoder.flush()
+    assert flushed.len() == 1
+    assert flushed[0].name is .Escape
+    assert !decoder.has_pending()
+}
+
+test "page and home/end sequences" {
+    let keys: Vec<Key> = decode_text("\x1b[5~\x1b[6~\x1b[H\x1b[F")
+    assert key_names(keys) == [KeyName.PageUp, KeyName.PageDown, KeyName.Home, KeyName.End]
+}
+
+test "application-mode cursor keys (SS3)" {
+    let keys: Vec<Key> = decode_text("\x1bOA")
+    assert keys.len() == 1
+    assert keys[0].name is .Up
+}
+
+test "bare escape" {
+    let keys: Vec<Key> = decode_text("\x1b")
+    assert keys.len() == 1
+    assert keys[0].name is .Escape
+}
+
+test "control keys" {
+    let keys: Vec<Key> = decode_text("\r\x7f\x03\x15")
+    assert key_names(keys) == [KeyName.Enter, KeyName.Backspace, KeyName.CtrlC, KeyName.CtrlU]
+}
+
+test "mixed buffer: escape sequence followed by chars" {
+    let keys: Vec<Key> = decode_text("\x1b[Bnq")
+    assert keys.len() == 3
+    assert keys[0].name is .Down
+    assert keys[1].name is .Char && keys[1].ch == "n"
+    assert keys[2].name is .Char && keys[2].ch == "q"
+}
+
+test "unknown CSI sequence is skipped, following keys survive" {
+    let keys: Vec<Key> = decode_text("\x1b[1;5Cq")
+    assert keys.len() == 1
+    assert keys[0].name is .Char && keys[0].ch == "q"
+}
+
+test "SGR mouse wheel reports" {
+    let keys: Vec<Key> = decode_text("\x1b[<64;10;5M\x1b[<65;10;5M")
+    assert key_names(keys) == [KeyName.WheelUp, KeyName.WheelDown]
+}
+
+test "wheel with modifier held still scrolls" {
+    let keys: Vec<Key> = decode_text("\x1b[<68;1;1M\x1b[<81;1;1M")
+    assert key_names(keys) == [KeyName.WheelUp, KeyName.WheelDown]
+}
+
+test "wheel report split across input chunks is decoded once complete" {
+    let decoder: KeyDecoder = KeyDecoder.new()
+    let a: [u8] = "\x1b[<6"
+    let b: [u8] = "5;120;4"
+    let c: [u8] = "0M"
+    let k1: Vec<Key> = decoder.decode(a)
+    let k2: Vec<Key> = decoder.decode(b)
+    let k3: Vec<Key> = decoder.decode(c)
+    assert k1.len() + k2.len() + k3.len() == 1
+    assert k3[0].name is .WheelDown
+}
+
+test "left-button press is a click with 1-based coordinates" {
+    let keys: Vec<Key> = decode_text("\x1b[<0;12;3M")
+    assert keys.len() == 1
+    assert keys[0].name is .Click
+    assert keys[0].x == 12 && keys[0].y == 3
+}
+
+test "click with a modifier held is still a click" {
+    let keys: Vec<Key> = decode_text("\x1b[<16;1;1M")
+    assert keys.len() == 1
+    assert keys[0].name is .Click && keys[0].x == 1 && keys[0].y == 1
+}
+
+test "releases, motion, and other buttons are dropped without stray keys" {
+    let keys: Vec<Key> = decode_text("\x1b[<0;5;5m\x1b[<32;6;5M\x1b[<1;5;5M\x1b[<2;5;5M")
+    assert keys.len() == 0
+}
+
+test "tab and shift-tab" {
+    let keys: Vec<Key> = decode_text("\t\x1b[Z")
+    assert key_names(keys) == [KeyName.Tab, KeyName.BackTab]
+}
+
+/// Decode `chunks` with a pause after each that is long enough for the pager
+/// to flush.
+priv fn with_pauses(chunks: [str]) -> Vec<Key> {
+    let decoder: KeyDecoder = KeyDecoder.new()
+    let keys: Vec<Key> = []
+    for chunk in chunks {
+        let input: [u8] = chunk
+        for key in move decoder.decode(input) {
+            keys.push(key)
+        }
+        for key in move decoder.flush() {
+            keys.push(key)
+        }
+    }
+    keys
+}
+
+test "a mouse report split by a long pause types no keys, wherever it is split" {
+    let report: str = "\x1b[<65;12;40M"
+    for at in 2..report.len() {
+        let keys: Vec<Key> = with_pauses([report[..at].clone(), report[at..].clone()])
+        assert key_names(keys) == [KeyName.WheelDown]
+    }
+    // A release: no "m" key.
+    assert with_pauses(["\x1b[<0;12;4", "0m"]).len() == 0
+    assert key_names(with_pauses(["\x1b[<6", "5;12", ";40M"])) == [KeyName.WheelDown]
+}
+
+test "a pause right after ESC still recognizes the rest" {
+    assert key_names(with_pauses(["\x1b", "[<65;12;40M"])) == [KeyName.Escape, KeyName.WheelDown]
+    assert key_names(with_pauses(["\x1b", "[A"])) == [KeyName.Escape, KeyName.Up]
+    assert key_names(with_pauses(["\x1b", "OB"])) == [KeyName.Escape, KeyName.Down]
+    assert key_names(with_pauses(["\x1bO", "B"])) == [KeyName.Down]
+}
+
+test "a sequence that is never completed does not swallow the next key" {
+    let typed: Vec<Key> = with_pauses(["\x1b[<65;1", "j"])
+    assert key_names(typed) == [KeyName.Char]
+    assert typed[0].ch == "j"
+    assert key_names(with_pauses(["\x1b[<65;1", "\x03"])) == [KeyName.CtrlC]
+    assert key_names(with_pauses(["\x1b[<65;1", "\x1b[B"])) == [KeyName.Down]
+    let after_csi: Vec<Key> = with_pauses(["\x1b[1;5", "q"])
+    assert key_names(after_csi) == [KeyName.Char]
+    assert after_csi[0].ch == "q"
+}
+
+test "keys typed after Escape stay keys" {
+    let bracket: Vec<Key> = with_pauses(["\x1b", "[", "5"])
+    assert key_names(bracket) == [KeyName.Escape, KeyName.Char, KeyName.Char]
+    assert bracket[1].ch == "[" && bracket[2].ch == "5"
+    let letter: Vec<Key> = with_pauses(["\x1b", "O", "A"])
+    assert key_names(letter) == [KeyName.Escape, KeyName.Char, KeyName.Char]
+    assert letter[1].ch == "O" && letter[2].ch == "A"
+}
+
+test "wheel reports interleaved with typed keys" {
+    let keys: Vec<Key> = decode_text("j\x1b[<65;3;3Mq")
+    assert keys.len() == 3
+    assert keys[0].name is .Char && keys[0].ch == "j"
+    assert keys[1].name is .WheelDown
+    assert keys[2].name is .Char && keys[2].ch == "q"
+}

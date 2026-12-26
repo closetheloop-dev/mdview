@@ -16,11 +16,16 @@ const MARKDOWN_EXT = /\.(md|markdown|mdx)$/i;
 
 export type LoadResult = { tokens: Token[]; source: string } | { error: string };
 
+/** Parse markdown. A byte order mark would hide a heading on the first line. */
+function parse(source: string): Token[] {
+  return marked.lexer(source.replace(/^\uFEFF/, ""));
+}
+
 /** Read and parse a markdown file; read errors become a message, not a throw. */
 export function loadFile(path: string): LoadResult {
   try {
     const source = readFileSync(path, "utf8");
-    return { tokens: marked.lexer(source), source };
+    return { tokens: parse(source), source };
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };
   }
@@ -49,12 +54,21 @@ export function expandTilde(path: string): string {
   return path;
 }
 
+function inode(path: string): number | null {
+  try {
+    return statSync(path).ino;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Autoreload: watch the file's parent directory (event-driven, and
  * rename-proof against editors that save via write-temp-then-rename, unlike
  * watching the file's inode) and hand each re-parsed version to `onChange`.
- * Falls back to stat polling on filesystems without change events. Returns
- * a function that stops watching.
+ * Falls back to stat polling on filesystems without change events, and when
+ * the directory itself is removed or replaced. Returns a function that stops
+ * watching.
  */
 export function watchForChanges(
   path: string,
@@ -79,7 +93,7 @@ export function watchForChanges(
     }
     if (source === lastSource) return;
     lastSource = source;
-    onChange(marked.lexer(source));
+    onChange(parse(source));
   };
 
   // Editors emit several events per save; coalesce them.
@@ -89,7 +103,14 @@ export function watchForChanges(
   };
 
   let watcher: FSWatcher | null = null;
+  const poll = () => {
+    watcher?.close();
+    watcher = null;
+    watchFile(target, { interval: 2000 }, trigger);
+  };
   try {
+    const dir = dirname(target);
+    const folder = inode(dir);
     const name = basename(target);
     // Rename events can't be filtered by name: Bun's Linux directory watch
     // reports a rename only under the OLD name (observed on 1.3.14: mv
@@ -97,11 +118,14 @@ export function watchForChanges(
     // pass a null filename. Any rename in the directory triggers the
     // (debounced, content-compared) reload; exact-name filtering applies
     // only to "change" events.
-    watcher = watch(dirname(target), (event, filename) => {
+    watcher = watch(dir, (event, filename) => {
       if (event === "rename" || filename === null || filename === name) trigger();
+      // A watcher stays with a folder that was removed or renamed, and
+      // doesn't see a new one in its place.
+      if (watcher && inode(dir) !== folder) poll();
     });
   } catch {
-    watchFile(target, { interval: 2000 }, trigger);
+    poll();
   }
   return () => {
     if (timer) clearTimeout(timer);

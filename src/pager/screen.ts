@@ -23,8 +23,9 @@ export function enterScreen(): void {
   process.stdout.write(ENTER_ALT);
 
   process.on("exit", leaveScreen);
-  process.on("SIGINT", onFatalSignal);
-  process.on("SIGTERM", onFatalSignal);
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) {
+    process.on(signal, onFatalSignal);
+  }
   process.on("uncaughtException", onCrash);
 }
 
@@ -51,8 +52,11 @@ export function setMouse(on: boolean): void {
 }
 
 function onFatalSignal(): void {
-  leaveScreen();
-  process.exit(130);
+  try {
+    leaveScreen(); // may fail after SIGHUP: the terminal can be gone already
+  } finally {
+    process.exit(130);
+  }
 }
 
 function onCrash(err: unknown): void {

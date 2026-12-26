@@ -1,0 +1,13 @@
+namespace mdview.app
+
+test "paintFrame: home cursor, rows with clear-to-EOL separated by CRLF" {
+    let frame: std.bytes.Bytes = paint_frame(["ab", "", "\x1b[7mxy\x1b[0m"])
+    let text: str = frame.to_str() ?? ""
+    assert text == "\x1b[Hab\x1b[K\r\n\x1b[K\r\n\x1b[7mxy\x1b[0m\x1b[K"
+}
+
+test "paintFrame: empty frame is just home cursor" {
+    let frame: std.bytes.Bytes = paint_frame([])
+    let text: str = frame.to_str() ?? ""
+    assert text == "\x1b[H"
+}

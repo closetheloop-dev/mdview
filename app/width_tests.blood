@@ -1,0 +1,58 @@
+namespace mdview.app
+
+test "displayWidth: ascii" {
+    assert display_width("hello") == 5
+}
+
+test "displayWidth: empty" {
+    assert display_width("") == 0
+}
+
+test "displayWidth: accented" {
+    assert display_width("héllo") == 5
+}
+
+test "displayWidth: cjk is double width" {
+    assert display_width("日本語") == 6
+}
+
+test "displayWidth: family emoji is one cell pair" {
+    assert display_width("👨‍👩‍👧") == 2
+}
+
+test "graphemes: splits family emoji as one unit" {
+    let parts: Vec<str> = graphemes("a👨‍👩‍👧b")
+    assert parts.len() == 3
+    assert parts[0] == "a"
+    assert parts[1] == "👨‍👩‍👧"
+    assert parts[2] == "b"
+}
+
+test "graphemes: combining accent stays attached" {
+    let parts: Vec<str> = graphemes("e\u{301}x")
+    assert parts.len() == 2
+    assert parts[0] == "e\u{301}"
+    assert parts[1] == "x"
+}
+
+test "truncateToWidth: no-op when it fits" {
+    assert truncate_to_width("abc", 5) == "abc"
+}
+
+test "truncateToWidth: cuts at width" {
+    assert truncate_to_width("abcdef", 3) == "abc"
+}
+
+test "truncateToWidth: ellipsis counted in budget" {
+    assert truncate_to_width("abcdef", 4, "…") == "abc…"
+}
+
+test "truncateToWidth: never splits a wide char" {
+    // 日=2 cols; width 3 fits only one full char
+    assert truncate_to_width("日本語", 3) == "日"
+}
+
+test "truncateToWidth: never returns an ellipsis wider than the budget" {
+    let truncated: str = truncate_to_width("abcdef", 1, "...")
+    assert display_width(truncated) <= 1
+}

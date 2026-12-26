@@ -1,0 +1,253 @@
+namespace mdview.app
+
+pub struct Style {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub dim: bool = false
+    pub strike: bool = false
+    pub inverse: bool = false
+    /// 256-color foreground index; `.None` is the terminal default.
+    pub fg: Option<u64> = .None
+    /// Link target (href) of the text, for click/Enter link following. Not painted.
+    pub link: Option<str> = .None
+    /// Style-object identity for wrapping: spans merge only when they share
+    /// one identity. `0` marks an anonymous style unique to its own span.
+    pub id: u64 = 0
+}
+
+/// Allocates fresh style-object identities. Identity `1` is reserved for the
+/// table border style, which is one shared object across all tables.
+@derive(Copy)
+pub struct StyleAlloc {
+    pub next: u64 = 1,
+}
+
+pub fn StyleAlloc.new() -> StyleAlloc {
+    StyleAlloc {}
+}
+
+/// A copy of `base` with a fresh style identity (`{ ...base }` in mdview).
+pub fn StyleAlloc.fresh(mut a: StyleAlloc, base: Style) -> Style {
+    a.next += 1
+    let style: Style = base.clone()
+    style.id = a.next
+    style
+}
+
+pub struct Span {
+    pub text: str
+    pub style: Style
+}
+
+pub const RESET: str = "\x1b[0m"
+
+@derive(Copy)
+pub struct Theme {
+    pub heading: u64
+    pub inline_code: u64
+    pub code_block: u64
+    pub link: u64
+    pub link_url: u64
+    pub border: u64
+}
+
+/// 256-color indexes used across the renderer.
+pub const THEME: Theme = Theme {
+    heading: 81,
+    inline_code: 203,
+    code_block: 250,
+    link: 75,
+    link_url: 244,
+    border: 244,
+}
+
+priv fn needs_sanitize(text: str) -> bool {
+    let n: u64 = text.len()
+    let at: u64 = 0
+    while at < n {
+        let b: u8 = text.byte(at)
+        if b == '\t' || b == 0x7f || b <= 0x08 || (b >= 0x0b && b <= 0x1f) {
+            return true
+        }
+        if b == 0xc2 && at + 1 < n {
+            let next: u8 = text.byte(at + 1)
+            if next >= 0x80 && next <= 0x9f {
+                return true
+            }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn push_sanitized(mut out: str, text: str) {
+    let n: u64 = text.len()
+    let run_start: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let b: u8 = text.byte(at)
+        let skip: u64 = if b == '\t' {
+            1
+        } else if b == 0x7f || b <= 0x08 || (b >= 0x0b && b <= 0x1f) {
+            1
+        } else if b == 0xc2 && at + 1 < n && text.byte(at + 1) >= 0x80 && text.byte(at + 1) <= 0x9f {
+            2
+        } else {
+            0
+        }
+        if skip == 0 {
+            at += 1
+            continue
+        }
+        if run_start < at {
+            let run: view str = text[run_start..at]
+            out.push(run)
+        }
+        if b == '\t' {
+            out.push(" ")
+        }
+        at += skip
+        run_start = at
+    }
+    if run_start < n {
+        let run: view str = text[run_start..n]
+        out.push(run)
+    }
+}
+
+/// Strip terminal control bytes (ESC, BEL, ...) so document content and
+/// filenames can never inject escape sequences into the terminal; tabs
+/// become single spaces so column math stays consistent. "\n" is kept —
+/// the wrapper uses it as its hard-break marker.
+pub fn sanitize_text(text: str) -> str {
+    if !needs_sanitize(text) {
+        return text.clone()
+    }
+    let out: str = std.text.with_capacity(text.len())
+    push_sanitized(mut out, text)
+    out
+}
+
+priv fn push_sgr_code(mut out: str, mut has_code: bool, code: u64) {
+    if has_code {
+        out.push(";")
+    } else {
+        has_code = true
+    }
+    std.text.push_u64(mut out, code)
+}
+
+priv fn sgr(style: Style) -> str {
+    let codes: str = ""
+    let has_code: bool = false
+    if style.bold {
+        push_sgr_code(mut codes, mut has_code, 1)
+    }
+    if style.dim {
+        push_sgr_code(mut codes, mut has_code, 2)
+    }
+    if style.italic {
+        push_sgr_code(mut codes, mut has_code, 3)
+    }
+    if style.underline {
+        push_sgr_code(mut codes, mut has_code, 4)
+    }
+    if style.inverse {
+        push_sgr_code(mut codes, mut has_code, 7)
+    }
+    if style.strike {
+        push_sgr_code(mut codes, mut has_code, 9)
+    }
+    if style.fg is .Some(fg) {
+        push_sgr_code(mut codes, mut has_code, 38)
+        push_sgr_code(mut codes, mut has_code, 5)
+        push_sgr_code(mut codes, mut has_code, fg)
+    }
+    if !has_code {
+        return ""
+    }
+    let out: str = "\x1b["
+    out.push(codes)
+    out.push("m")
+    out
+}
+
+priv fn push_painted_span(mut out: str, was_styled: bool, style: Style, text: str) -> bool {
+    let styled: bool = was_styled
+    let esc: str = sgr(style)
+    if esc.len() > 0 {
+        if styled {
+            out.push(RESET)
+        }
+        out.push(esc)
+        styled = true
+    } else if styled {
+        out.push(RESET)
+        styled = false
+    }
+    // Defense in depth; content is also sanitized at ingestion.
+    push_sanitized(mut out, text)
+    styled
+}
+
+/// Serialize spans to an ANSI string, resetting styles at the end.
+pub fn paint_spans(spans: [Span]) -> str {
+    let out: str = ""
+    let styled: bool = false
+    for span in spans {
+        styled = push_painted_span(mut out, styled, span.style, span.text)
+    }
+    if styled {
+        out.push(RESET)
+    }
+    out
+}
+
+/// Serialize spans cut to at most `max` display columns, without cloning the
+/// spans first.
+pub fn paint_spans_to_width(spans: [Span], max: u64) -> str {
+    let total: u64 = 0
+    for span in spans {
+        total += display_width(span.text)
+    }
+    let out: str = ""
+    let styled: bool = false
+    if total <= max {
+        for span in spans {
+            styled = push_painted_span(mut out, styled, span.style, span.text)
+        }
+    } else {
+        let used: u64 = 0
+        for span in spans {
+            let width: u64 = display_width(span.text)
+            if used + width <= max {
+                styled = push_painted_span(mut out, styled, span.style, span.text)
+                used += width
+                continue
+            }
+            let text: str = ""
+            let at: u64 = 0
+            let n: u64 = span.text.len()
+            while at < n {
+                let end: u64 = std.text.next_grapheme(span.text, at)
+                let cluster: view str = span.text[at..end]
+                let cluster_width: u64 = std.text.grapheme_width(cluster)
+                if used + cluster_width > max {
+                    break
+                }
+                text.push(cluster)
+                used += cluster_width
+                at = end
+            }
+            if text.len() > 0 {
+                styled = push_painted_span(mut out, styled, span.style, text)
+            }
+            break
+        }
+    }
+    if styled {
+        out.push(RESET)
+    }
+    out
+}

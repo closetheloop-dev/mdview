@@ -1,0 +1,249 @@
+namespace mdview.app
+
+priv fn fold_test_line(text: str) -> Line {
+    mk_line([Span { text: text.clone(), style: Style {} }])
+}
+
+priv fn scalar_string(cp: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    let _ = b.push_scalar(cp)
+    b.into_str() ?? ""
+}
+
+priv fn mapping_string(f: FoldScalar) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12)
+    let _ = b.push_scalar(f.c0)
+    if f.len > 1 {
+        let _ = b.push_scalar(f.c1)
+    }
+    if f.len > 2 {
+        let _ = b.push_scalar(f.c2)
+    }
+    b.into_str() ?? ""
+}
+
+priv fn parse_hex_range(s: str, start: u64, end: u64) -> u32 {
+    let value: u32 = 0
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        let digit: u32 = if b >= 48 && b <= 57 {
+            (b - 48).to_u32()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u32()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u32()
+        } else {
+            0
+        }
+        value = value * 16 + digit
+        i += 1
+    }
+    value
+}
+
+priv fn parse_mapping(field: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let b: [u8] = field
+    let n: u64 = field.len()
+    let at: u64 = 0
+    while at < n {
+        while at < n && (b[at] == 32 || b[at] == 9) {
+            at += 1
+        }
+        let lo: u64 = at
+        while at < n && b[at] != 32 && b[at] != 9 {
+            at += 1
+        }
+        if lo < at {
+            out.push(parse_hex_range(field, lo, at))
+        }
+    }
+    out
+}
+
+priv fn mapping_of(vals: Vec<u32>) -> FoldScalar {
+    assert vals.len() >= 1 && vals.len() <= 3
+    FoldScalar {
+        len: vals.len().to_u8(),
+        c0: vals[0],
+        c1: if vals.len() > 1 { vals[1] } else { 0 },
+        c2: if vals.len() > 2 { vals[2] } else { 0 },
+    }
+}
+
+test "generated case-fold table matches pinned CaseFolding.txt exactly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let raw: str = std.sys.Fs.read_text("data/CaseFolding.txt")?
+        let entries: Vec<(u32, FoldScalar)> = []
+        let keys: Vec<u32> = []
+        let targets: Vec<u32> = []
+        for line in raw.lines() {
+            if line.len() == 0 || line.starts_with("#") {
+                continue
+            }
+            let bytes: [u8] = line
+            let semi1: u64 = std.bytes.find_byte(bytes, 0, line.len(), 59)
+            if semi1 >= line.len() {
+                continue
+            }
+            let cp: u32 = parse_hex_range(line, 0, semi1)
+            let semi2: u64 = std.bytes.find_byte(bytes, semi1 + 1, line.len(), 59)
+            if semi2 >= line.len() {
+                continue
+            }
+            let status: str = line[semi1 + 1..semi2].trim()
+            if status != "C" && status != "F" {
+                continue
+            }
+            let semi3: u64 = std.bytes.find_byte(bytes, semi2 + 1, line.len(), 59)
+            let map_end: u64 = if semi3 < line.len() { semi3 } else { line.len() }
+            let vals: Vec<u32> = parse_mapping(line[semi2 + 1..map_end])
+            if vals.len() == 0 {
+                continue
+            }
+            for v in vals {
+                if !targets.contains(v) {
+                    targets.push(v)
+                }
+            }
+            keys.push(cp)
+            entries.push((cp, mapping_of(vals)))
+        }
+        for target in targets {
+            if keys.contains(target) {
+                continue
+            }
+            let lower: u32 = std.text.lower_char(std.text.Char(target))
+            if lower != target {
+                entries.push((target, FoldScalar {
+                    len: 1, c0: target, c1: 0, c2: 0,
+                }))
+            }
+        }
+        entries.sort_by { a, b => a.0.cmp(b.0) }
+        assert entries.len() == fold_entry_count()
+        for i in 0..entries.len() {
+            let got: (u32, FoldScalar) = fold_entry(i)
+            assert got.0 == entries[i].0
+            assert got.1.len == entries[i].1.len
+            assert got.1.c0 == entries[i].1.c0
+            assert got.1.c1 == entries[i].1.c1
+            assert got.1.c2 == entries[i].1.c2
+        }
+    }
+}
+
+test "case-fold table spot checks: expansions, sigma, ligatures, long s" {
+    assert fold_string("ß") == "ss"
+    assert fold_string("ς") == "σ"
+    assert fold_string("ﬃ") == "ffi"
+    assert fold_string("ſ") == "s"
+    assert fold_string("ǰ") == "j\u{30c}"
+}
+
+priv fn table_contains(cp: u32) -> bool {
+    for i in 0..fold_entry_count() {
+        if fold_entry(i).0 == cp {
+            return true
+        }
+    }
+    false
+}
+
+test "case-fold table contains no compatibility mappings" {
+    assert !table_contains(0x00a0)
+    assert !table_contains(0x00b2)
+    assert !table_contains(0x2460)
+    assert fold_string("\u{a0}") == "\u{a0}"
+    assert fold_string("²") == "²"
+    assert fold_string("①") == "①"
+}
+
+test "case-fold table matching invariants: folding is idempotent" {
+    for i in 0..fold_entry_count() {
+        let (_cp, f): (u32, FoldScalar) = fold_entry(i)
+        let folded: str = mapping_string(f)
+        let once: str = fold_string(folded)
+        let twice: str = fold_string(once)
+        assert twice == once
+    }
+}
+
+test "case-fold table matching invariants: folded form as query matches original once covering it" {
+    for i in 0..fold_entry_count() {
+        let (cp, f): (u32, FoldScalar) = fold_entry(i)
+        let folded: str = mapping_string(f)
+        if has_upper_or_title(folded) {
+            continue
+        }
+        let ch: str = scalar_string(cp)
+        let text: str = "\u{2603}${ch}\u{2603}"
+        let m: Vec<Match> = find_matches([fold_test_line(text)], folded)
+        assert m.len() == 1
+        assert m[0].line == 0
+        assert m[0].start == 3
+        assert m[0].end == 3 + ch.len()
+    }
+}
+
+test "case-fold table matching invariants: lowercase original matches folded spelling" {
+    for i in 0..fold_entry_count() {
+        let (cp, f): (u32, FoldScalar) = fold_entry(i)
+        let ch: str = scalar_string(cp)
+        let folded: str = mapping_string(f)
+        if has_upper_or_title(ch) || has_upper_or_title(folded) {
+            continue
+        }
+        let m: Vec<Match> = find_matches([fold_test_line(folded)], ch)
+        assert m.len() >= 1
+        assert m[0].start == 0
+    }
+}
+
+test "case-fold table matching invariants: expansion pieces give at most one match" {
+    for i in 0..fold_entry_count() {
+        let (cp, f): (u32, FoldScalar) = fold_entry(i)
+        if f.len <= 1 {
+            continue
+        }
+        let ch: str = scalar_string(cp)
+        let pieces: Vec<u32> = []
+        pieces.push(f.c0)
+        if !pieces.contains(f.c1) {
+            pieces.push(f.c1)
+        }
+        if !pieces.contains(f.c2) {
+            pieces.push(f.c2)
+        }
+        for piece in pieces {
+            if is_upper_or_title(piece) {
+                continue
+            }
+            let piece_text: str = scalar_string(piece)
+            let m: Vec<Match> = find_matches([fold_test_line(ch)], piece_text)
+            assert m.len() <= 1
+            if m.len() == 1 {
+                assert m[0].line == 0
+                assert m[0].start == 0
+                assert m[0].end == ch.len()
+            }
+        }
+    }
+}
+
+test "case-fold table matching invariants: offsets stay within the original string" {
+    for i in 0..fold_entry_count() {
+        let (cp, f): (u32, FoldScalar) = fold_entry(i)
+        let folded: str = mapping_string(f)
+        if has_upper_or_title(folded) {
+            continue
+        }
+        let ch: str = scalar_string(cp)
+        let text: str = "a${ch}b${ch}"
+        for m in find_matches([fold_test_line(text)], folded) {
+            assert m.start < m.end
+            assert m.end <= text.len()
+        }
+    }
+}

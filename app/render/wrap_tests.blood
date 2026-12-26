@@ -1,0 +1,140 @@
+namespace mdview.app
+
+priv fn wrap_test_plain(lines: Vec<Vec<Span>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        let text: str = ""
+        for span in line {
+            text.push(span.text)
+        }
+        out.push(move text)
+    }
+    out
+}
+
+priv fn wrap_test_expect(lines: Vec<Vec<Span>>, expected: Vec<str>) {
+    let plain: Vec<str> = wrap_test_plain(lines)
+    assert plain.len() == expected.len()
+    for i in 0..expected.len() {
+        assert plain[i] == expected[i]
+    }
+}
+
+test "wrapSpans: no wrap when it fits" {
+    let spans: Vec<Span> = [Span { text: "hello world", style: Style {} }]
+    let expected: Vec<str> = ["hello world"]
+    wrap_test_expect(wrap_spans(spans, 20), expected)
+}
+
+test "wrapSpans: greedy wrap at word boundary, break spaces dropped" {
+    let spans: Vec<Span> = [Span { text: "aaa bbb ccc", style: Style {} }]
+    let expected: Vec<str> = ["aaa bbb", "ccc"]
+    wrap_test_expect(wrap_spans(spans, 7), expected)
+}
+
+test "wrapSpans: style preserved across split" {
+    let spans: Vec<Span> = [
+        Span { text: "plain ", style: Style {} },
+        Span { text: "boldword another", style: Style { bold: true } },
+    ]
+    let lines: Vec<Vec<Span>> = wrap_spans(spans, 12)
+    let expected: Vec<str> = ["plain", "boldword", "another"]
+    wrap_test_expect(lines, expected)
+    assert lines[1][0].style.bold
+    assert lines[2][0].style.bold
+}
+
+test "wrapSpans: hard-breaks an unbreakable long word" {
+    let url: str = std.text.repeat("x", 50)
+    let text: str = "see $url"
+    let spans: Vec<Span> = [Span { text, style: Style {} }]
+    let lines: Vec<Vec<Span>> = wrap_spans(spans, 20)
+    let plain: Vec<str> = wrap_test_plain(lines)
+    assert plain[0] == "see"
+    let rest: str = ""
+    for i in 1..plain.len() {
+        rest.push(plain[i])
+    }
+    assert rest == url
+    for i in 0..plain.len() {
+        assert display_width(plain[i]) <= 20
+    }
+}
+
+test "wrapSpans: newline forces a break" {
+    let spans: Vec<Span> = [Span { text: "a\nb", style: Style {} }]
+    let expected: Vec<str> = ["a", "b"]
+    wrap_test_expect(wrap_spans(spans, 20), expected)
+}
+
+test "wrapSpans: empty input yields one empty line" {
+    let spans: Vec<Span> = []
+    let expected: Vec<str> = [""]
+    wrap_test_expect(wrap_spans(spans, 10), expected)
+}
+
+test "wrapSpans: punctuation glued to a styled span never dangles at a wrap point" {
+    // Renders like: aa bb cc (`dd ee`).
+    let spans: Vec<Span> = [
+        Span { text: "aa bb cc (", style: Style {} },
+        Span { text: "dd ee", style: Style { fg: .Some(1) } },
+        Span { text: ").", style: Style {} },
+    ]
+    let expected_16: Vec<str> = ["aa bb cc (dd", "ee)."]
+    wrap_test_expect(wrap_spans(spans, 16), expected_16)
+    let expected_10: Vec<str> = ["aa bb cc", "(dd ee)."]
+    wrap_test_expect(wrap_spans(spans, 10), expected_10)
+}
+
+test "wrapSpans: glued word keeps each fragment's style" {
+    let spans: Vec<Span> = [
+        Span { text: "aa bb cc (", style: Style {} },
+        Span { text: "dd ee", style: Style { fg: .Some(1) } },
+        Span { text: ").", style: Style {} },
+    ]
+    let lines: Vec<Vec<Span>> = wrap_spans(spans, 10)
+    let line: Vec<Span> = lines[1]
+    assert line.len() == 3
+    assert line[0].text == "("
+    assert line[1].text == "dd ee"
+    assert line[2].text == ")."
+    assert line[0].style.fg is .None
+    assert line[1].style.fg is .Some(1)
+    assert line[2].style.fg is .None
+}
+
+test "wrapSpans: hard-break of a glued over-long word preserves styles" {
+    let spans: Vec<Span> = [
+        Span { text: "abc", style: Style { bold: true } },
+        Span { text: "defg", style: Style {} },
+    ]
+    let lines: Vec<Vec<Span>> = wrap_spans(spans, 4)
+    let expected: Vec<str> = ["abcd", "efg"]
+    wrap_test_expect(lines, expected)
+    assert lines[0].len() == 2
+    assert lines[0][0].text == "abc"
+    assert lines[0][0].style.bold
+    assert lines[0][1].text == "d"
+    assert !lines[0][1].style.bold
+    assert !lines[1][0].style.bold
+}
+
+test "wrapSpans: wraps on display width for CJK" {
+    // each char is 2 cols; width 4 fits two chars
+    let spans: Vec<Span> = [Span { text: "日本語文字", style: Style {} }]
+    let expected: Vec<str> = ["日本", "語文", "字"]
+    wrap_test_expect(wrap_spans(spans, 4), expected)
+}
+
+test "wrapSpans: spans sharing one style identity merge like one style object" {
+    let shared: Style = Style { bold: true, id: 9 }
+    let spans: Vec<Span> = [
+        Span { text: "aa ", style: shared.clone() },
+        Span { text: "bb", style: shared.clone() },
+    ]
+    let lines: Vec<Vec<Span>> = wrap_spans(spans, 10)
+    assert lines.len() == 1
+    assert lines[0].len() == 1
+    assert lines[0][0].text == "aa bb"
+    assert lines[0][0].style.id == 9
+}

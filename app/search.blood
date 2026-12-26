@@ -1,0 +1,331 @@
+namespace mdview.app
+
+@derive(Copy, Eq)
+pub struct Match {
+    pub line: u64
+    /// Byte offsets into the line's plain text.
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq)
+pub enum SearchDir {
+    Forward
+    Backward
+}
+
+struct FoldedLine {
+    text: str
+    starts: Vec<u64>
+    ends: Vec<u64>
+    mapped: bool
+}
+
+priv fn push_folded(mut out: std.bytes.Bytes, f: FoldScalar) {
+    let _ = out.push_scalar(f.c0)
+    if f.len > 1 {
+        let _ = out.push_scalar(f.c1)
+    }
+    if f.len > 2 {
+        let _ = out.push_scalar(f.c2)
+    }
+}
+
+/// Fold a string with the full case-fold table and lower fallback.
+pub fn fold_string(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 4)
+    let at: u64 = 0
+    let n: u64 = s.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        if d.c < 128 {
+            let b: u8 = d.c.to_u8()
+            out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        } else {
+            push_folded(mut out, fold_scalar(d.c))
+        }
+        at += d.len
+    }
+    out.into_str() ?? ""
+}
+
+/// Fold a line and remember, when folds change byte lengths, which original
+/// byte range each folded byte came from.
+priv fn fold_line(s: str) -> FoldedLine {
+    let n: u64 = s.len()
+    if n == 0 {
+        return FoldedLine { text: "", starts: [], ends: [], mapped: false }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let at: u64 = 0
+    let preserving: bool = true
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        let before: u64 = out.len()
+        let folded_scalars: u8 = if d.c < 128 {
+            let b: u8 = d.c.to_u8()
+            out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+            1
+        } else {
+            let f: FoldScalar = fold_scalar(d.c)
+            push_folded(mut out, f)
+            f.len
+        }
+        if folded_scalars != 1 || out.len() - before != d.len {
+            preserving = false
+            break
+        }
+        at += d.len
+    }
+    if preserving {
+        let folded: str = out.into_str() ?? ""
+        return FoldedLine { text: folded, starts: [], ends: [], mapped: false }
+    }
+    let mapped_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 4)
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < n {
+        let d: std.text.Decoded = std.text.decode_char(s, pos)
+        let before: u64 = mapped_out.len()
+        if d.c < 128 {
+            let b: u8 = d.c.to_u8()
+            mapped_out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        } else {
+            push_folded(mut mapped_out, fold_scalar(d.c))
+        }
+        let after: u64 = mapped_out.len()
+        let j: u64 = before
+        while j < after {
+            starts.push(pos)
+            ends.push(pos + d.len)
+            j += 1
+        }
+        pos += d.len
+    }
+    let folded: str = mapped_out.into_str() ?? ""
+    FoldedLine { text: folded, starts, ends, mapped: true }
+}
+
+/// Whether a string contains an uppercase (Lu) or titlecase (Lt) scalar.
+pub fn has_upper_or_title(s: str) -> bool {
+    for c in s.chars() {
+        if is_upper_or_title(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Find all literal substring matches. Smartcase searches exactly when the
+/// query has an uppercase or titlecase scalar; otherwise matching folds case.
+pub fn find_matches(lines: [Line], query: str) -> Vec<Match> {
+    let matches: Vec<Match> = []
+    if query.len() == 0 {
+        return matches
+    }
+    if has_upper_or_title(query) {
+        for line_no in 0..lines.len() {
+            let s: view str = lines[line_no].plain
+            let from: u64 = 0
+            loop {
+                let at: u64 = try {
+                    std.text.find_from(s, query, from)?
+                } catch {
+                    std.NotFound { .. } => break,
+                }
+                matches.push(Match { line: line_no, start: at, end: at + query.len() })
+                from = at + query.len()
+            }
+        }
+        return matches
+    }
+    let needle: str = fold_string(query)
+    if needle.len() == 0 {
+        return matches
+    }
+    for line_no in 0..lines.len() {
+        let filtered: FoldedLine = fold_line(lines[line_no].plain)
+        let from: u64 = 0
+        loop {
+            let at: u64 = try {
+                std.text.find_from(filtered.text, needle, from)?
+            } catch {
+                std.NotFound { .. } => break,
+            }
+            let start: u64 = if filtered.mapped { filtered.starts[at] } else { at }
+            let end: u64 = if filtered.mapped {
+                filtered.ends[at + needle.len() - 1]
+            } else {
+                at + needle.len()
+            }
+            let duplicate: bool = matches.len() > 0 && {
+                let prev: Match = matches[matches.len() - 1]
+                prev.line == line_no && prev.start == start && prev.end == end
+            }
+            if !duplicate {
+                matches.push(Match { line: line_no, start, end })
+            }
+            from = at + needle.len()
+        }
+    }
+    matches
+}
+
+/// Pick the starting match for a fresh search. Forward picks the first match
+/// at/below `top_line` (wrapping to the first), backward the last at/above it
+/// (wrapping to the last).
+pub fn pick_initial_match(matches: [Match], top_line: u64, dir: SearchDir) -> u64
+    requires matches.len() > 0 {
+    if dir is .Forward {
+        for i in 0..matches.len() {
+            if matches[i].line >= top_line {
+                return i
+            }
+        }
+        return 0
+    }
+    let i: u64 = matches.len()
+    while i > 0 {
+        let at: u64 = i - 1
+        if matches[at].line <= top_line {
+            return at
+        }
+        i = at
+    }
+    matches.len() - 1
+}
+
+/// In-session search history browsed with up/down in the search prompt.
+pub struct SearchHistory {
+    entries: Vec<str>
+    /// `i64` index, `-1` when not browsing.
+    index: i64
+    draft: str
+}
+
+pub fn SearchHistory.new() -> SearchHistory {
+    SearchHistory { entries: [], index: -1, draft: "" }
+}
+
+pub fn SearchHistory.push(mut h: SearchHistory, query: str) {
+    let last_differs: bool = h.entries.len() == 0
+        || h.entries[h.entries.len() - 1] != query
+    if query.len() > 0 && last_differs {
+        h.entries.push(query.clone())
+        if h.entries.len() > 100 {
+            h.entries.drop_front(1)
+        }
+    }
+    h.reset()
+}
+
+pub fn SearchHistory.reset(mut h: SearchHistory) {
+    h.index = -1
+    h.draft = ""
+}
+
+pub fn SearchHistory.touch(mut h: SearchHistory) {
+    h.index = -1
+}
+
+/// Up arrow: older entry, stashing `current` on first press.
+pub fn SearchHistory.back(mut h: SearchHistory, current: str) -> Option<str> {
+    if h.entries.len() == 0 {
+        return .None
+    }
+    if h.index == -1 {
+        h.draft = current.clone()
+        h.index = h.entries.len().to_i64()
+    }
+    if h.index == 0 {
+        return .Some(h.entries[0].clone())
+    }
+    h.index -= 1
+    .Some(h.entries[h.index.to_u64()].clone())
+}
+
+/// Down arrow: newer entry, restoring the draft past the newest.
+pub fn SearchHistory.forward(mut h: SearchHistory) -> Option<str> {
+    if h.index == -1 {
+        return .None
+    }
+    h.index += 1
+    if h.index >= h.entries.len().to_i64() {
+        let restored: str = h.draft.clone()
+        h.reset()
+        return .Some(restored)
+    }
+    .Some(h.entries[h.index.to_u64()].clone())
+}
+
+@derive(Copy, Eq)
+pub struct HighlightRange {
+    pub start: u64
+    pub end: u64
+    pub current: bool
+}
+
+/// Overlay highlight styling onto a line's spans, splitting spans at range
+/// boundaries. Offsets are plain-text byte indexes; the input line is untouched.
+pub fn apply_highlights(line: Line, ranges: [HighlightRange]) -> Vec<Span> {
+    if ranges.len() == 0 {
+        return line.spans.clone()
+    }
+    let out: Vec<Span> = []
+    let pos: u64 = 0
+    for span in line.spans {
+        let span_start: u64 = pos
+        let span_end: u64 = pos + span.text.len()
+        pos = span_end
+        let cuts: Vec<u64> = [span_start, span_end]
+        for r in ranges {
+            if r.start > span_start && r.start < span_end {
+                cuts.push(r.start)
+            }
+            if r.end > span_start && r.end < span_end {
+                cuts.push(r.end)
+            }
+        }
+        cuts.sort()
+        let unique: Vec<u64> = []
+        for cut in cuts {
+            if unique.len() == 0 || unique[unique.len() - 1] != cut {
+                unique.push(cut)
+            }
+        }
+        for i in 0..unique.len() {
+            if i + 1 >= unique.len() {
+                break
+            }
+            let from: u64 = unique[i]
+            let to: u64 = unique[i + 1]
+            if to <= from {
+                continue
+            }
+            let hit: bool = false
+            let current: bool = false
+            for r in ranges {
+                if r.start < to && r.end > from {
+                    hit = true
+                    current = r.current
+                    break
+                }
+            }
+            let text: str = span.text[from - span_start..to - span_start].clone()
+            if hit {
+                let style: Style = span.style.clone()
+                style.inverse = true
+                if current {
+                    style.bold = true
+                } else {
+                    style.dim = true
+                }
+                out.push(Span { text, style })
+            } else {
+                out.push(Span { text, style: span.style.clone() })
+            }
+        }
+    }
+    out
+}

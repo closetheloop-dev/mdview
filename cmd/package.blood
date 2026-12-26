@@ -1,0 +1,11 @@
+Package {
+    name: "mdview"
+    src: "."
+    entry: "mdview.main"
+    caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "mdview.app", source: .Path { path: "../app" }, caps: [.Env, .Fs, .Stdio] },
+        Dep { name: "mdview.term", source: .Path { path: "../term" }, allow_ffi: true },
+    ]
+}

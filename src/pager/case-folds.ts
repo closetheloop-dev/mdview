@@ -127,7 +127,6 @@ export const FULL_FOLDS = new Map<string, string>([
   ["\u{1c86}", "\u{044a}"], // CYRILLIC SMALL LETTER TALL HARD SIGN
   ["\u{1c87}", "\u{0463}"], // CYRILLIC SMALL LETTER TALL YAT
   ["\u{1c88}", "\u{a64b}"], // CYRILLIC SMALL LETTER UNBLENDED UK
-  ["\u{1c89}", "\u{1c8a}"], // CYRILLIC CAPITAL LETTER TJE
   ["\u{1e96}", "\u{0068}\u{0331}"], // LATIN SMALL LETTER H WITH LINE BELOW
   ["\u{1e97}", "\u{0074}\u{0308}"], // LATIN SMALL LETTER T WITH DIAERESIS
   ["\u{1e98}", "\u{0077}\u{030a}"], // LATIN SMALL LETTER W WITH RING ABOVE
@@ -215,13 +214,10 @@ export const FULL_FOLDS = new Map<string, string>([
   ["\u{1ff6}", "\u{03c9}\u{0342}"], // GREEK SMALL LETTER OMEGA WITH PERISPOMENI
   ["\u{1ff7}", "\u{03c9}\u{0342}\u{03b9}"], // GREEK SMALL LETTER OMEGA WITH PERISPOMENI AND YPOGEGRAMMENI
   ["\u{1ffc}", "\u{03c9}\u{03b9}"], // GREEK CAPITAL LETTER OMEGA WITH PROSGEGRAMMENI
-  ["\u{a7cb}", "\u{0264}"], // LATIN CAPITAL LETTER RAMS HORN
-  ["\u{a7cc}", "\u{a7cd}"], // LATIN CAPITAL LETTER S WITH DIAGONAL STROKE
-  ["\u{a7ce}", "\u{a7cf}"], // LATIN CAPITAL LETTER PHARYNGEAL VOICED FRICATIVE
-  ["\u{a7d2}", "\u{a7d3}"], // LATIN CAPITAL LETTER DOUBLE THORN
-  ["\u{a7d4}", "\u{a7d5}"], // LATIN CAPITAL LETTER DOUBLE WYNN
-  ["\u{a7da}", "\u{a7db}"], // LATIN CAPITAL LETTER LAMBDA
-  ["\u{a7dc}", "\u{019b}"], // LATIN CAPITAL LETTER LAMBDA WITH STROKE
+  ["\u{a7dd}", "\u{a7dd}"], // identity fold; toLowerCase would move it
+  ["\u{a7e2}", "\u{a7e2}"], // identity fold; toLowerCase would move it
+  ["\u{ab6c}", "\u{ab6c}"], // identity fold; toLowerCase would move it
+  ["\u{ab6d}", "\u{ab6d}"], // identity fold; toLowerCase would move it
   ["\u{ab70}", "\u{13a0}"], // CHEROKEE SMALL LETTER A
   ["\u{ab71}", "\u{13a1}"], // CHEROKEE SMALL LETTER E
   ["\u{ab72}", "\u{13a2}"], // CHEROKEE SMALL LETTER I
@@ -314,51 +310,20 @@ export const FULL_FOLDS = new Map<string, string>([
   ["\u{fb15}", "\u{0574}\u{056b}"], // ARMENIAN SMALL LIGATURE MEN INI
   ["\u{fb16}", "\u{057e}\u{0576}"], // ARMENIAN SMALL LIGATURE VEW NOW
   ["\u{fb17}", "\u{0574}\u{056d}"], // ARMENIAN SMALL LIGATURE MEN XEH
-  ["\u{10d50}", "\u{10d70}"], // GARAY CAPITAL LETTER A
-  ["\u{10d51}", "\u{10d71}"], // GARAY CAPITAL LETTER CA
-  ["\u{10d52}", "\u{10d72}"], // GARAY CAPITAL LETTER MA
-  ["\u{10d53}", "\u{10d73}"], // GARAY CAPITAL LETTER KA
-  ["\u{10d54}", "\u{10d74}"], // GARAY CAPITAL LETTER BA
-  ["\u{10d55}", "\u{10d75}"], // GARAY CAPITAL LETTER JA
-  ["\u{10d56}", "\u{10d76}"], // GARAY CAPITAL LETTER SA
-  ["\u{10d57}", "\u{10d77}"], // GARAY CAPITAL LETTER WA
-  ["\u{10d58}", "\u{10d78}"], // GARAY CAPITAL LETTER LA
-  ["\u{10d59}", "\u{10d79}"], // GARAY CAPITAL LETTER GA
-  ["\u{10d5a}", "\u{10d7a}"], // GARAY CAPITAL LETTER DA
-  ["\u{10d5b}", "\u{10d7b}"], // GARAY CAPITAL LETTER XA
-  ["\u{10d5c}", "\u{10d7c}"], // GARAY CAPITAL LETTER YA
-  ["\u{10d5d}", "\u{10d7d}"], // GARAY CAPITAL LETTER TA
-  ["\u{10d5e}", "\u{10d7e}"], // GARAY CAPITAL LETTER RA
-  ["\u{10d5f}", "\u{10d7f}"], // GARAY CAPITAL LETTER NYA
-  ["\u{10d60}", "\u{10d80}"], // GARAY CAPITAL LETTER FA
-  ["\u{10d61}", "\u{10d81}"], // GARAY CAPITAL LETTER NA
-  ["\u{10d62}", "\u{10d82}"], // GARAY CAPITAL LETTER PA
-  ["\u{10d63}", "\u{10d83}"], // GARAY CAPITAL LETTER HA
-  ["\u{10d64}", "\u{10d84}"], // GARAY CAPITAL LETTER OLD KA
-  ["\u{10d65}", "\u{10d85}"], // GARAY CAPITAL LETTER OLD NA
-  ["\u{16ea0}", "\u{16ebb}"], // BERIA ERFE CAPITAL LETTER ARKAB
-  ["\u{16ea1}", "\u{16ebc}"], // BERIA ERFE CAPITAL LETTER BASIGNA
-  ["\u{16ea2}", "\u{16ebd}"], // BERIA ERFE CAPITAL LETTER DARBAI
-  ["\u{16ea3}", "\u{16ebe}"], // BERIA ERFE CAPITAL LETTER EH
-  ["\u{16ea4}", "\u{16ebf}"], // BERIA ERFE CAPITAL LETTER FITKO
-  ["\u{16ea5}", "\u{16ec0}"], // BERIA ERFE CAPITAL LETTER GOWAY
-  ["\u{16ea6}", "\u{16ec1}"], // BERIA ERFE CAPITAL LETTER HIRDEABO
-  ["\u{16ea7}", "\u{16ec2}"], // BERIA ERFE CAPITAL LETTER I
-  ["\u{16ea8}", "\u{16ec3}"], // BERIA ERFE CAPITAL LETTER DJAI
-  ["\u{16ea9}", "\u{16ec4}"], // BERIA ERFE CAPITAL LETTER KOBO
-  ["\u{16eaa}", "\u{16ec5}"], // BERIA ERFE CAPITAL LETTER LAKKO
-  ["\u{16eab}", "\u{16ec6}"], // BERIA ERFE CAPITAL LETTER MERI
-  ["\u{16eac}", "\u{16ec7}"], // BERIA ERFE CAPITAL LETTER NINI
-  ["\u{16ead}", "\u{16ec8}"], // BERIA ERFE CAPITAL LETTER GNA
-  ["\u{16eae}", "\u{16ec9}"], // BERIA ERFE CAPITAL LETTER NGAY
-  ["\u{16eaf}", "\u{16eca}"], // BERIA ERFE CAPITAL LETTER OI
-  ["\u{16eb0}", "\u{16ecb}"], // BERIA ERFE CAPITAL LETTER PI
-  ["\u{16eb1}", "\u{16ecc}"], // BERIA ERFE CAPITAL LETTER ERIGO
-  ["\u{16eb2}", "\u{16ecd}"], // BERIA ERFE CAPITAL LETTER ERIGO TAMURA
-  ["\u{16eb3}", "\u{16ece}"], // BERIA ERFE CAPITAL LETTER SERI
-  ["\u{16eb4}", "\u{16ecf}"], // BERIA ERFE CAPITAL LETTER SHEP
-  ["\u{16eb5}", "\u{16ed0}"], // BERIA ERFE CAPITAL LETTER TATASOUE
-  ["\u{16eb6}", "\u{16ed1}"], // BERIA ERFE CAPITAL LETTER UI
-  ["\u{16eb7}", "\u{16ed2}"], // BERIA ERFE CAPITAL LETTER WASSE
-  ["\u{16eb8}", "\u{16ed3}"], // BERIA ERFE CAPITAL LETTER AY
+  ["\u{1df40}", "\u{1df40}"], // identity fold; toLowerCase would move it
+  ["\u{1df48}", "\u{1df48}"], // identity fold; toLowerCase would move it
+  ["\u{1df4a}", "\u{1df4a}"], // identity fold; toLowerCase would move it
+  ["\u{1df4d}", "\u{1df4d}"], // identity fold; toLowerCase would move it
+  ["\u{1df51}", "\u{1df51}"], // identity fold; toLowerCase would move it
+  ["\u{1df68}", "\u{1df68}"], // identity fold; toLowerCase would move it
+  ["\u{1df6a}", "\u{1df6a}"], // identity fold; toLowerCase would move it
+  ["\u{1df6c}", "\u{1df6c}"], // identity fold; toLowerCase would move it
+  ["\u{1df6e}", "\u{1df6e}"], // identity fold; toLowerCase would move it
+  ["\u{1df72}", "\u{1df72}"], // identity fold; toLowerCase would move it
+  ["\u{1df74}", "\u{1df74}"], // identity fold; toLowerCase would move it
+  ["\u{1df76}", "\u{1df76}"], // identity fold; toLowerCase would move it
+  ["\u{1df78}", "\u{1df78}"], // identity fold; toLowerCase would move it
+  ["\u{1df7a}", "\u{1df7a}"], // identity fold; toLowerCase would move it
+  ["\u{1df7c}", "\u{1df7c}"], // identity fold; toLowerCase would move it
+  ["\u{1df7e}", "\u{1df7e}"], // identity fold; toLowerCase would move it
 ]);

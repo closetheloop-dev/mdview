@@ -1,0 +1,251 @@
+namespace mdview.app
+
+@derive(Copy)
+priv struct WrapPiece {
+    span: u64
+    start: u64
+    end: u64
+}
+
+// A piece belongs to one input span and carries that span's style id.
+// Nonzero ids name one shared style object across spans; id 0 keeps the input
+// span itself as identity, so anonymous spans stay distinct.
+priv struct CurrentSpan {
+    text: str
+    style: Style
+    source: u64
+}
+
+priv struct WrapState {
+    width: u64
+    lines: Vec<Vec<Span>>
+    current: Vec<CurrentSpan>
+    current_width: u64
+    pending: Vec<WrapPiece>
+    pending_width: u64
+}
+
+priv fn WrapState.new(width: u64) -> WrapState {
+    WrapState {
+        width,
+        lines: [],
+        current: [],
+        current_width: 0,
+        pending: [],
+        pending_width: 0,
+    }
+}
+
+priv fn WrapState.flush(mut st: WrapState) {
+    let old: Vec<CurrentSpan> = std.mem.take(mut st.current)
+    let line: Vec<Span> = []
+    for out_span in move old {
+        let CurrentSpan { text, style, source: _ } = move out_span
+        line.push(Span { text: move text, style: move style })
+    }
+    st.lines.push(move line)
+    st.current_width = 0
+    st.pending.clear()
+    st.pending_width = 0
+}
+
+priv fn WrapState.push_piece(mut st: WrapState, spans: [Span], piece: WrapPiece) {
+    let text: view str = spans[piece.span].text[piece.start..piece.end]
+    let style_id: u64 = spans[piece.span].style.id
+    if st.current.len() > 0 {
+        let last: u64 = st.current.len() - 1
+        if st.current[last].style.id == style_id
+            && (style_id != 0 || st.current[last].source == piece.span) {
+            st.current[last].text.push(text)
+            return
+        }
+    }
+    let style: Style = spans[piece.span].style.clone()
+    let owned: str = text.to_owned()
+    st.current.push(CurrentSpan { text: owned, style, source: piece.span })
+}
+
+priv fn WrapState.add_space(mut st: WrapState, piece: WrapPiece, width: u64) {
+    if st.current.len() > 0 {
+        st.pending.push(piece)
+        st.pending_width += width
+    }
+}
+
+priv fn WrapState.add_word(mut st: WrapState, spans: [Span], word: [WrapPiece], word_width: u64) {
+    let space_width: u64 = st.pending_width
+    if st.current_width + space_width + word_width <= st.width {
+        for i in 0..st.pending.len() {
+            let piece: WrapPiece = st.pending[i]
+            st.push_piece(spans, piece)
+        }
+        st.current_width += space_width
+        st.pending.clear()
+        st.pending_width = 0
+        for i in 0..word.len() {
+            st.push_piece(spans, word[i])
+        }
+        st.current_width += word_width
+        return
+    }
+    // Doesn't fit: break the line (dropping the pending spaces).
+    if st.current.len() > 0 {
+        st.flush()
+    }
+    if word_width <= st.width {
+        for i in 0..word.len() {
+            st.push_piece(spans, word[i])
+        }
+        st.current_width = word_width
+        return
+    }
+    st.hard_break_word(spans, word)
+}
+
+/// Hard-break a word wider than the whole line, keeping each grapheme's style.
+priv fn WrapState.hard_break_word(
+    mut st: WrapState,
+    spans: [Span],
+    word: [WrapPiece],
+) {
+    for i in 0..word.len() {
+        let piece: WrapPiece = word[i]
+        let piece_text: view str = spans[piece.span].text[piece.start..piece.end]
+        let n: u64 = piece_text.len()
+        let at: u64 = 0
+        let chunk_start: u64 = 0
+        while at < n {
+            let next: u64 = std.text.next_grapheme(piece_text, at)
+            let cluster: view str = piece_text[at..next]
+            let cluster_width: u64 = std.text.grapheme_width(cluster)
+            if st.current_width + cluster_width > st.width && st.current_width > 0 {
+                if chunk_start < at {
+                    st.push_piece(spans, WrapPiece {
+                        span: piece.span,
+                        start: piece.start + chunk_start,
+                        end: piece.start + at,
+                    })
+                }
+                st.flush()
+                chunk_start = at
+            }
+            st.current_width += cluster_width
+            at = next
+        }
+        if chunk_start < n {
+            st.push_piece(spans, WrapPiece {
+                span: piece.span,
+                start: piece.start + chunk_start,
+                end: piece.end,
+            })
+        }
+    }
+}
+
+/// Word-wrap styled spans to `width` display columns, preserving styles
+/// across split points. "\n" characters force a break. Words wider than the
+/// width are hard-broken at grapheme boundaries. Returns at least one
+/// (possibly empty) line.
+///
+/// Adjacent fragments with no whitespace between them are one word even when
+/// they come from different spans (e.g. punctuation hugging a code span), so
+/// a line never breaks at a pure style boundary.
+priv fn wrap_spans(spans: [Span], max_width: u64) -> Vec<Vec<Span>> {
+    let width: u64 = if max_width < 1 { 1 } else { max_width }
+    let state: WrapState = WrapState.new(width)
+    let word: Vec<WrapPiece> = []
+    let word_width: u64 = 0
+    for span_index in 0..spans.len() {
+        let text: view str = spans[span_index].text
+        let n: u64 = text.len()
+        let at: u64 = 0
+        while at < n {
+            let b: u8 = text.byte(at)
+            if b == '\n' {
+                if word.len() > 0 {
+                    state.add_word(spans, word.view_of(), word_width)
+                    word.clear()
+                    word_width = 0
+                }
+                state.flush()
+                at += 1
+            } else if b == ' ' {
+                if word.len() > 0 {
+                    state.add_word(spans, word.view_of(), word_width)
+                    word.clear()
+                    word_width = 0
+                }
+                let start: u64 = at
+                at += 1
+                while at < n && text.byte(at) == ' ' {
+                    at += 1
+                }
+                let piece: WrapPiece = WrapPiece { span: span_index, start, end: at }
+                state.add_space(piece, at - start)
+            } else {
+                let start: u64 = at
+                at += 1
+                while at < n {
+                    let next_byte: u8 = text.byte(at)
+                    if next_byte == '\n' || next_byte == ' ' {
+                        break
+                    }
+                    at += 1
+                }
+                let piece_text: view str = text[start..at]
+                word.push(WrapPiece { span: span_index, start, end: at })
+                word_width += std.text.str_width(piece_text)
+            }
+        }
+    }
+    if word.len() > 0 {
+        state.add_word(spans, word.view_of(), word_width)
+    }
+    if state.current.len() > 0 || state.lines.len() == 0 {
+        state.flush()
+    }
+    state.lines
+}
+
+/// Cut spans so their total display width fits `max` columns.
+pub fn truncate_spans_to_width(spans: [Span], max: u64) -> Vec<Span> {
+    let total: u64 = 0
+    for span in spans {
+        total += display_width(span.text)
+    }
+    let out: Vec<Span> = []
+    if total <= max {
+        for span in spans {
+            out.push(span.clone())
+        }
+        return out
+    }
+    let used: u64 = 0
+    for span in spans {
+        let width: u64 = display_width(span.text)
+        if used + width <= max {
+            out.push(span.clone())
+            used += width
+            continue
+        }
+        let text: str = ""
+        let at: u64 = 0
+        let n: u64 = span.text.len()
+        while at < n {
+            let end: u64 = std.text.next_grapheme(span.text, at)
+            let cluster: view str = span.text[at..end]
+            let cluster_width: u64 = std.text.grapheme_width(cluster)
+            if used + cluster_width > max {
+                break
+            }
+            text.push(cluster)
+            used += cluster_width
+            at = end
+        }
+        if text.len() > 0 {
+            out.push(Span { text, style: span.style.clone() })
+        }
+        break
+    }
+    out
+}

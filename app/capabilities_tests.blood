@@ -1,0 +1,446 @@
+// Source-level capability guard for the shipped program.
+//
+// This test scans shipped Blood sources as text, so it cannot prove what the
+// compiler actually links. It cannot see inside std, md/ansi, or future
+// dependencies; cannot catch effects reached through an allowed API used for
+// an unintended purpose, through a different namespace or generated code; and
+// cannot prevent edits to this test or its allowlist. The compiler's package
+// capability and FFI checks remain the real enforcement.
+namespace mdview.app
+
+/// Shipped source roots scanned for capabilities beyond reading files, listing
+/// directories, watching for changes and writing terminal output.
+priv const SCAN_ROOTS: [str; 3] = ["app", "term", "cmd"]
+
+/// Every use of these roots must be on ALLOWED_SENSITIVE_APIS.
+priv const SENSITIVE_ROOTS: [str; 5] = [
+    "std.sys.Fs.",
+    "std.sys.Stdio.",
+    "std.sys.Env.",
+    "std.os.",
+    "std.net",
+]
+
+priv const ALLOWED_SENSITIVE_APIS: [str; 33] = [
+    "std.sys.Fs.exists",
+    "std.sys.Fs.list_lossless",
+    "std.sys.Fs.read_into",
+    "std.sys.Fs.resolve",
+    "std.sys.Fs.stat_follow_os",
+    "std.sys.Fs.stat_os",
+    "std.sys.Stdio.eprintln",
+    "std.sys.Env.var",
+    "std.os.DirListing",
+    "std.os.EAGAIN",
+    "std.os.EINTR",
+    "std.os.EIO",
+    "std.os.ELOOP",
+    "std.os.ENAMETOOLONG",
+    "std.os.ENOMEM",
+    "std.os.ENOSPC",
+    "std.os.EPIPE",
+    "std.os.EROFS",
+    "std.os.Errno",
+    "std.os.Libc",
+    "std.os.Libc.ioctl",
+    "std.os.Libc.read",
+    "std.os.Libc.write",
+    "std.os.SockValue",
+    "std.os.SockValue.load_u32_le",
+    "std.os.SockValue.put_u32_le",
+    "std.os.args",
+    "std.os.target_os",
+    "std.os.term_exit_enter_raw",
+    "std.os.term_exit_finish_for",
+    "std.os.term_exit_step_for",
+    "std.os.term_exit_take_resumed",
+    "std.os.term_winsize",
+]
+
+/// Second net: names that must never appear in shipped sources even if a new
+/// sensitive API is accidentally added to the allowlist above.
+priv const FORBIDDEN_WORDS: [str; 45] = [
+    "std.sys.Fs.write",
+    "std.sys.write_text",
+    "std.sys.Fs.remove",
+    "std.sys.Fs.rename",
+    "std.sys.Fs.copy_file",
+    "std.sys.Fs.create_dir",
+    "std.sys.Fs.make_dir_all",
+    "std.sys.Fs.set_file_mode",
+    "std.sys.Fs.set_times",
+    "std.sys.Fs.open",
+    "std.sys.Fs.link",
+    "std.sys.Fs.symlink",
+    "std.sys.Fs.exchange",
+    "std.sys.Fs.truncate",
+    "std.sys.Fs.sync",
+    "std.sys.Fs.write_at",
+    "std.sys.Fs.write_all",
+    "std.os.save_atomic",
+    "std.os.replace_file",
+    "std.os.Libc.open",
+    "std.os.Libc.creat",
+    "std.os.Libc.unlink",
+    "std.os.Libc.rename",
+    "std.os.Libc.mkdir",
+    "std.os.Libc.chmod",
+    "std.os.Libc.exec",
+    "std.os.Libc.fork",
+    "std.os.Libc.socket",
+    "std.os.Libc.connect",
+    "std.os.Libc.bind",
+    "std.os.Libc.listen",
+    "std.os.Libc.system",
+    "std.sys.Process",
+    "std.sys.SystemProcess",
+    "std.sys.command",
+    "std.sys.spawn",
+    "std.net",
+    "std.http",
+    "std.ws",
+    "std.sys.Net",
+    "std.sys.net",
+    "std.sys.Dns",
+    "std.sys.Tls",
+    "std.sys.Tcp",
+    "std.sys.Udp",
+]
+
+priv const EXPECTED_FFI_SYMBOLS: [str; 9] = [
+    "isatty",
+    "signal",
+    "close",
+    "poll",
+    "sigprocmask",
+    "signalfd",
+    "inotify_init1",
+    "inotify_add_watch",
+    "inotify_rm_watch",
+]
+
+priv fn collect_shipped_sources(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let path: str = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            collect_shipped_sources(path, mut out)?
+        } else if entry.kind is .File && entry.name.ends_with(".blood")
+            && !entry.name.ends_with("_tests.blood") {
+            out.push(move path)
+        }
+    }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn find_bytes(haystack: [u8], needle: [u8], from: u64) -> u64 {
+    let n: u64 = haystack.len
+    let m: u64 = needle.len
+    if m == 0 {
+        return 0
+    }
+    let i: u64 = from
+    while i + m <= n {
+        let j: u64 = 0
+        while j < m && haystack[i + j] == needle[j] {
+            j += 1
+        }
+        if j == m {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn find_byte(bytes: [u8], from: u64, target: u8) -> u64 {
+    let i: u64 = from
+    while i < bytes.len {
+        if bytes[i] == target {
+            return i
+        }
+        i += 1
+    }
+    bytes.len
+}
+
+/// Collect every dotted use under SENSITIVE_ROOTS, e.g. `std.sys.Fs.read_into`
+/// or `std.net`. A bare root with no member is recorded as that root.
+priv fn collect_api_uses(text: str, mut out: Vec<str>) {
+    let bytes: [u8] = text
+    for root in SENSITIVE_ROOTS {
+        let root_bytes: [u8] = root
+        let at: u64 = 0
+        while at < bytes.len {
+            let found: u64 = find_bytes(bytes, root_bytes, at)
+            if found >= bytes.len {
+                break
+            }
+            let after: u64 = found + root_bytes.len
+            at = after
+            if found > 0 && is_ident_byte(bytes[found - 1]) {
+                continue
+            }
+            let root_ends_dot: bool = root_bytes[root_bytes.len - 1] == '.'
+            if !root_ends_dot && after < bytes.len && is_ident_byte(bytes[after]) {
+                continue
+            }
+            let end: u64 = extend_api_path(bytes, after)
+            let trimmed: u64 = trim_trailing_dots(bytes, found, end)
+            out.push(text[found..trimmed].clone())
+        }
+    }
+}
+
+priv fn extend_api_path(bytes: [u8], start: u64) -> u64 {
+    let end: u64 = start
+    while end < bytes.len && (is_ident_byte(bytes[end]) || bytes[end] == '.') {
+        end += 1
+    }
+    end
+}
+
+priv fn trim_trailing_dots(bytes: [u8], start: u64, end: u64) -> u64 {
+    let out: u64 = end
+    while out > start && bytes[out - 1] == '.' {
+        out -= 1
+    }
+    out
+}
+
+priv fn compact_text(text: str) -> str {
+    text.replace(" ", "").replace("\t", "").replace("\n", "").replace("\r", "")
+}
+
+priv fn collect_caps(text: str, mut out: Vec<str>) {
+    let bytes: [u8] = text
+    let key: [u8] = "caps:"
+    let at: u64 = 0
+    while at < bytes.len {
+        let found: u64 = find_bytes(bytes, key, at)
+        if found >= bytes.len {
+            break
+        }
+        let open: u64 = find_byte(bytes, found + key.len, '[')
+        assert open < bytes.len
+        let close: u64 = find_byte(bytes, open + 1, ']')
+        assert close < bytes.len
+        out.push(text[open..close + 1].clone())
+        at = close + 1
+    }
+}
+
+priv fn count_substring(text: str, needle: str) -> u64 {
+    let haystack: [u8] = text
+    let pat: [u8] = needle
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < haystack.len {
+        let found: u64 = find_bytes(haystack, pat, at)
+        if found >= haystack.len {
+            break
+        }
+        count += 1
+        at = found + pat.len
+    }
+    count
+}
+
+priv fn extract_symbols(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let key: [u8] = "symbols:"
+    let at: u64 = find_bytes(bytes, key, 0)
+    if at >= bytes.len {
+        return out
+    }
+    let open: u64 = find_byte(bytes, at + key.len, '[')
+    assert open < bytes.len
+    let close: u64 = find_byte(bytes, open + 1, ']')
+    assert close < bytes.len
+    let i: u64 = open + 1
+    while i < close {
+        if bytes[i] == '"' {
+            let start: u64 = i + 1
+            let j: u64 = start
+            while j < close && bytes[j] != '"' {
+                j += 1
+            }
+            assert j < close
+            out.push(text[start..j].clone())
+            i = j + 1
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+test "capability source scan: finds shipped non-test sources and read paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let sources: Vec<str> = []
+        for root in SCAN_ROOTS {
+            collect_shipped_sources(root, mut sources)?
+        }
+        std.r#test.assert_msg(sources.len() >= 20, "scanned only ${sources.len()} source files")
+        let saw_main: bool = false
+        let saw_term: bool = false
+        let saw_read: bool = false
+        let saw_libc: bool = false
+        for path in sources {
+            if path == "app/main.blood" { saw_main = true }
+            if path == "term/terminal.blood" { saw_term = true }
+            let text: str = std.sys.Fs.read_text(path)?
+            let uses: Vec<str> = []
+            collect_api_uses(text, mut uses)
+            for api_name in uses {
+                if api_name == "std.sys.Fs.read_into" { saw_read = true }
+                if api_name == "std.os.Libc.write" { saw_libc = true }
+            }
+        }
+        std.r#test.assert_msg(saw_main, "scanner missed app/main.blood")
+        std.r#test.assert_msg(saw_term, "scanner missed term/terminal.blood")
+        std.r#test.assert_msg(saw_read, "scanner missed the read capability")
+        std.r#test.assert_msg(saw_libc, "scanner missed term's Libc write")
+    }
+}
+
+priv fn is_allowed_api(api_name: str) -> bool {
+    for api in ALLOWED_SENSITIVE_APIS {
+        if api == api_name {
+            return true
+        }
+    }
+    false
+}
+
+test "capability source scan: every sensitive API use is allowlisted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let sources: Vec<str> = []
+        for root in SCAN_ROOTS {
+            collect_shipped_sources(root, mut sources)?
+        }
+        std.r#test.assert_msg(sources.len() >= 20, "scanned only ${sources.len()} source files")
+        for path in sources {
+            let text: str = std.sys.Fs.read_text(path)?
+            let uses: Vec<str> = []
+            collect_api_uses(text, mut uses)
+            for api_name in uses {
+                std.r#test.assert_msg(
+                    is_allowed_api(api_name),
+                    "unlisted capability `${api_name}` in ${path}",
+                )
+            }
+        }
+    }
+}
+
+test "capability source scan: no filesystem writes, processes, network or dynamic code" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let sources: Vec<str> = []
+        for root in SCAN_ROOTS {
+            collect_shipped_sources(root, mut sources)?
+        }
+        std.r#test.assert_msg(sources.len() >= 20, "scanned only ${sources.len()} source files")
+        for path in sources {
+            let text: str = std.sys.Fs.read_text(path)?
+            for api in FORBIDDEN_WORDS {
+                std.r#test.assert_msg(
+                    !text.contains(api),
+                    "forbidden capability `${api}` in ${path}",
+                )
+            }
+            for line in text.lines() {
+                if line.contains("std.os.Libc.write(") {
+                    std.r#test.assert_msg(
+                        line.contains("std.os.Libc.write(1,") || line.contains("std.os.Libc.write(2,"),
+                        "raw write outside stdout/stderr in ${path}: ${line.trim()}",
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn assert_caps(text: str, expected_count: u64, expected: str, path: str) needs { std.test.Asserts } {
+    let caps_list: Vec<str> = []
+    collect_caps(text, mut caps_list)
+    std.r#test.assert_msg(
+        caps_list.len() == expected_count,
+        "${path} has ${caps_list.len()} caps declarations, expected ${expected_count}",
+    )
+    for caps in caps_list {
+        std.r#test.assert_msg(
+            compact_text(caps) == expected,
+            "${path} caps changed: ${caps}",
+        )
+    }
+}
+
+test "capability manifests: main caps and FFI are expected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let text: str = std.sys.Fs.read_text("cmd/package.blood")?
+        assert_caps(text, 2, "[.Env,.Fs,.Stdio]", "cmd/package.blood")
+        let compact: str = compact_text(text)
+        std.r#test.assert_msg(
+            compact.contains("ffi:Ffi{}") && count_substring(text, "symbols:") == 0,
+            "cmd/package.blood FFI block changed",
+        )
+    }
+}
+
+test "capability manifests: app caps and no FFI are expected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let text: str = std.sys.Fs.read_text("app/package.blood")?
+        assert_caps(text, 1, "[.Env,.Fs,.Stdio]", "app/package.blood")
+        std.r#test.assert_msg(
+            !compact_text(text).contains("ffi:")
+                && count_substring(text, "symbols:") == 0,
+            "app/package.blood gained an FFI block",
+        )
+    }
+}
+
+test "capability manifests: term caps and FFI symbols are expected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let text: str = std.sys.Fs.read_text("term/package.blood")?
+        assert_caps(text, 1, "[]", "term/package.blood")
+        std.r#test.assert_msg(
+            count_substring(text, "symbols:") == 1,
+            "term/package.blood must have exactly one FFI symbol list",
+        )
+        let symbols: Vec<str> = extract_symbols(text)
+        std.r#test.assert_msg(
+            symbols.len() == EXPECTED_FFI_SYMBOLS.len(),
+            "term/package.blood has ${symbols.len()} FFI symbols, expected ${EXPECTED_FFI_SYMBOLS.len()}",
+        )
+        for i in 0..symbols.len() {
+            std.r#test.assert_msg(
+                symbols[i] == EXPECTED_FFI_SYMBOLS[i],
+                "term/package.blood FFI symbol ${i} is `${symbols[i]}`, expected `${EXPECTED_FFI_SYMBOLS[i]}`",
+            )
+        }
+    }
+}
+
+test "capability source scan: Libc and Live/System providers stay in main and term" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let sources: Vec<str> = []
+        for root in SCAN_ROOTS {
+            collect_shipped_sources(root, mut sources)?
+        }
+        std.r#test.assert_msg(sources.len() >= 20, "scanned only ${sources.len()} source files")
+        for path in sources {
+            if path == "cmd/main.blood" || path.starts_with("term/") {
+                continue
+            }
+            let text: str = std.sys.Fs.read_text(path)?
+            std.r#test.assert_msg(!text.contains("Libc"), "Libc mentioned in ${path}")
+            std.r#test.assert_msg(!text.contains("Live"), "Live provider mentioned in ${path}")
+            std.r#test.assert_msg(!text.contains("System"), "System provider mentioned in ${path}")
+        }
+    }
+}

@@ -1,0 +1,72 @@
+namespace mdview.app
+
+pub const VERSION: str = "v0.3.0"
+
+pub const USAGE: str = "Usage: mdview <file.md>...\n\nTerminal markdown viewer. Opens an interactive pager on a TTY, one tab\nper file; prints plain rendered text when piped (one file only).\n\nOptions:\n  -w, --wrap-tables  Start with table cells wrapped instead of truncated\n  -h, --help         Show this help\n  -v, --version      Show version\n\nKeys: j/k or arrows scroll · d/u half page · f/b or PgDn/PgUp page\n      g/G top/bottom · / search, ? backward (up/down: history)\n      n/N next/prev in search direction · Esc clear\n      t toggle table wrapping · m toggle mouse (wheel scrolls; turn it\n      off, or hold Shift while dragging, to select text)\nTabs: [ ] previous/next tab · 1-9 go to tab · click a tab to switch\n      o open a file by path (Tab completes) · O pick a file from a list\n      Tab/Shift-Tab select a link · Enter or click opens a .md link\n      q close tab (quits on the last) · x quit (asks) · Ctrl-C quit"
+
+pub enum ArgAction {
+    Help
+    Version
+    UnknownOption { option: str }
+    Run { wrap_tables: bool, paths: Vec<str> }
+}
+
+/// Parse command-line arguments, stopping at the first help, version or unknown option.
+pub fn parse_args(args: Vec<str>) -> ArgAction {
+    let paths: Vec<str> = []
+    let options_ended: bool = false
+    let wrap_tables: bool = false
+    for arg in args {
+        if options_ended || !arg.starts_with("-") || arg == "-" {
+            paths.push(arg.clone())
+        } else if arg == "--" {
+            options_ended = true
+        } else if arg == "-w" || arg == "--wrap-tables" {
+            wrap_tables = true
+        } else if arg == "-h" || arg == "--help" {
+            return ArgAction.Help
+        } else if arg == "-v" || arg == "--version" {
+            return ArgAction.Version
+        } else {
+            return ArgAction.UnknownOption { option: arg.clone() }
+        }
+    }
+    ArgAction.Run { wrap_tables, paths }
+}
+
+pub enum RunPlan {
+    Interactive
+    MultipleFilesPiped
+    Load { path: str }
+}
+
+/// Decide what a run with at least one file path should do.
+priv fn plan_run(paths: Vec<str>, stdin_terminal: bool, stdout_terminal: bool) -> RunPlan {
+    if stdin_terminal && stdout_terminal {
+        return RunPlan.Interactive
+    }
+    if paths.len() > 1 {
+        return RunPlan.MultipleFilesPiped
+    }
+    RunPlan.Load { path: paths[0].clone() }
+}
+
+pub fn usage_output() -> str {
+    "${USAGE}\n"
+}
+
+pub fn version_output() -> str {
+    "mdview ${VERSION}\n"
+}
+
+pub fn unknown_option_message(option: str) -> str {
+    "mdview: unknown option ${option}\n\n${USAGE}"
+}
+
+pub fn multiple_files_message() -> str {
+    "mdview: multiple files need an interactive terminal"
+}
+
+pub fn cannot_open_message(path: str, error: str) -> str {
+    "mdview: cannot open ${path}: ${error}"
+}

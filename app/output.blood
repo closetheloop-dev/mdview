@@ -1,0 +1,26 @@
+namespace mdview.app
+
+@derive(Copy)
+pub enum WriteOutcome {
+    Complete
+    Closed
+}
+
+/// Write all of `bytes` to standard output. A closed reader is reported as `Closed`.
+/// Not with `std.sys.Stdio`, which gives up halfway if the output is non-blocking.
+pub fn write_stdout_complete(bytes: [u8]) -> WriteOutcome
+    needs { mdview.term.TerminalHost } fails { std.sys.IoError } {
+    try {
+        mdview.term.write_stdout(bytes)?
+        WriteOutcome.Complete
+    } catch {
+        std.os.Errno { code } => failed_write(code)?,
+    }
+}
+
+priv fn failed_write(code: i32) -> WriteOutcome fails { std.sys.IoError } {
+    if code == std.os.EPIPE {
+        return WriteOutcome.Closed
+    }
+    fail std.sys.io_of(code, "<stdout>")
+}
