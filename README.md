@@ -1,5 +1,7 @@
 # mdview
 
+[![BloodPkg](https://bloodpkg.org/badge/closetheloop-dev/mdview.svg)](https://bloodpkg.org/pkg/closetheloop-dev/mdview/)
+
 A terminal markdown viewer that ships as a single binary. There are two
 implementations of the same program:
 
